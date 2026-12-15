@@ -370,6 +370,164 @@ class CacheManager:
             "stats": self.get_cache_stats(),
         }
 
+    def save_session_note(
+        self,
+        session_id: str,
+        *,
+        preset: str,
+        custom_instruction: str,
+        markdown: str,
+        referenced_frames: list[str],
+        include_visuals: bool,
+        embed_images: bool,
+        consolidated: bool,
+        chunk_count: int,
+        model_id: str,
+        session_title: str = "",
+    ) -> dict[str, Any]:
+        """Persist generated Markdown notes and metadata inside `./.cache/sessions/<id>/notes/`."""
+        session_dir = self._session_dir(session_id)
+        if not session_dir.is_dir():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        notes_dir = session_dir / "notes"
+        notes_dir.mkdir(parents=True, exist_ok=True)
+
+        now = datetime.now()
+        note_id = f"note_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        md_path = notes_dir / f"{note_id}.md"
+        md_path.write_text(markdown, encoding="utf-8")
+
+        record = {
+            "note_id": note_id,
+            "session_id": Path(session_id).name,
+            "session_title": session_title or Path(session_id).name,
+            "created_at": now.isoformat(timespec="seconds"),
+            "preset": preset,
+            "custom_instruction": custom_instruction,
+            "include_visuals": include_visuals,
+            "embed_images": embed_images,
+            "consolidated": consolidated,
+            "chunk_count": chunk_count,
+            "referenced_frames": list(referenced_frames),
+            "model_id": model_id,
+            "markdown": markdown,
+        }
+        (notes_dir / f"{note_id}.json").write_text(
+            json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return record
+
+    def list_session_notes(self, session_id: str) -> list[dict[str, Any]]:
+        """List saved notes for a session ordered newest first."""
+        session_dir = self._session_dir(session_id)
+        if not session_dir.is_dir():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        notes_dir = session_dir / "notes"
+        if not notes_dir.is_dir():
+            return []
+        notes: list[dict[str, Any]] = []
+        for path in sorted(notes_dir.glob("*.json"), reverse=True):
+            try:
+                notes.append(json.loads(path.read_text(encoding="utf-8")))
+            except json.JSONDecodeError:
+                continue
+        return notes
+
+    def get_session_note(self, session_id: str, note_id: str) -> dict[str, Any]:
+        """Load one saved session note record."""
+        session_dir = self._session_dir(session_id)
+        note_path = session_dir / "notes" / f"{Path(note_id).name}.json"
+        if not note_path.is_file():
+            raise FileNotFoundError(f"Note not found: {note_id}")
+        return json.loads(note_path.read_text(encoding="utf-8"))
+
+    def export_session_note_zip(self, session_id: str, note_id: str) -> bytes:
+        """Bundle `<session_id>_notes.md` with referenced `frames/*.jpg` inside a zip."""
+        note = self.get_session_note(session_id, note_id)
+        session_dir = self._session_dir(session_id)
+        safe_id = session_dir.name
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"notes_{safe_id}.md", str(note.get("markdown", "")))
+            for fname in note.get("referenced_frames") or []:
+                safe_fname = Path(str(fname)).name
+                img_path = session_dir / "frames" / safe_fname
+                if img_path.is_file():
+                    zf.write(img_path, arcname=f"frames/{safe_fname}")
+        return buf.getvalue()
+
+    def save_srt_translation(
+        self,
+        job_id: str,
+        *,
+        target_language: str,
+        srt_text: str,
+        cue_count: int,
+        batch_count: int,
+        used_frame_count: int,
+        fallback_cues: int,
+        bilingual: bool,
+        model_id: str,
+    ) -> dict[str, Any]:
+        """Save translated SubRip output and metadata under `./.cache/jobs/<job_id>/translations/`."""
+        job_dir = self.settings.jobs_dir / Path(job_id).name
+        if not job_dir.is_dir():
+            raise FileNotFoundError(f"SRT job directory not found: {job_id}")
+        trans_dir = job_dir / "translations"
+        trans_dir.mkdir(parents=True, exist_ok=True)
+
+        now = datetime.now()
+        slug = "".join(
+            ch.lower() if ch.isalnum() else "_" for ch in target_language.strip()
+        ).strip("_") or "translated"
+        trans_id = f"tr_{slug}_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
+        srt_path = trans_dir / f"{trans_id}.srt"
+        srt_path.write_text(srt_text, encoding="utf-8")
+
+        record = {
+            "trans_id": trans_id,
+            "job_id": Path(job_id).name,
+            "created_at": now.isoformat(timespec="seconds"),
+            "target_language": target_language,
+            "cue_count": cue_count,
+            "batch_count": batch_count,
+            "used_frame_count": used_frame_count,
+            "fallback_cues": fallback_cues,
+            "bilingual": bilingual,
+            "model_id": model_id,
+            "srt_text": srt_text,
+        }
+        (trans_dir / f"{trans_id}.json").write_text(
+            json.dumps(record, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
+        return record
+
+    def list_srt_translations(self, job_id: str) -> list[dict[str, Any]]:
+        """List saved SRT translations for a job ordered newest first."""
+        trans_dir = self.settings.jobs_dir / Path(job_id).name / "translations"
+        if not trans_dir.is_dir():
+            return []
+        items: list[dict[str, Any]] = []
+        for path in sorted(trans_dir.glob("*.json"), reverse=True):
+            try:
+                items.append(json.loads(path.read_text(encoding="utf-8")))
+            except json.JSONDecodeError:
+                continue
+        return items
+
+    def get_srt_translation_path(self, job_id: str, trans_id: str) -> tuple[Path, dict[str, Any]]:
+        """Return `(srt_path, metadata_dict)` for a translated SRT output."""
+        trans_dir = self.settings.jobs_dir / Path(job_id).name / "translations"
+        safe_id = Path(trans_id).name
+        srt_path = trans_dir / f"{safe_id}.srt"
+        meta_path = trans_dir / f"{safe_id}.json"
+        if not srt_path.is_file():
+            raise FileNotFoundError(f"Translated SRT not found: {safe_id}")
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        return srt_path, meta
+
     def _session_dir(self, session_id: str) -> Path:
         safe_id = Path(session_id).name
         return self.settings.sessions_dir / safe_id

@@ -225,8 +225,110 @@
                 <button class="btn btn-ghost btn-sm export-btn" data-fmt="md" type="button" title="Export Markdown (auto-bundles .zip with images when visual cues exist)">.md</button>
                 <button class="btn btn-ghost btn-sm export-btn" data-fmt="srt" type="button">.srt</button>
               </div>
+              <button id="toggle-notes-panel-btn" class="btn btn-secondary btn-sm" type="button" title="Generate notes or summary via local/web LLM">
+                Notes / AI
+              </button>
             </div>
           </div>
+
+          <section id="notes-panel" class="llm-drawer" hidden>
+            <div class="row-between llm-drawer-head">
+              <div class="row-gap">
+                <strong>AI Notes &amp; Summary</strong>
+                <span id="llm-status-pill" class="pill pill-muted">LLM: idle</span>
+              </div>
+              <div class="row-gap">
+                <button id="check-llm-btn" class="btn btn-ghost btn-sm" type="button">Check LLM</button>
+                <button id="close-notes-panel-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+              </div>
+            </div>
+
+            <div class="llm-form-grid">
+              <div class="field-inline">
+                <label for="note-preset-select">Preset</label>
+                <select id="note-preset-select">
+                  <option value="detailed">Detailed Structured Notes</option>
+                  <option value="class_notes">Class / Study Notes</option>
+                  <option value="summary">Executive Summary &amp; Updates</option>
+                  <option value="actions">Action Items &amp; Decisions</option>
+                  <option value="custom">Custom Instruction Only</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="note-reasoning-effort">Reasoning</label>
+                <select id="note-reasoning-effort">
+                  <option value="none" selected>Off (none / 0)</option>
+                  <option value="minimal">Minimal</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="note-cooldown-sec">Thermal Cooldown</label>
+                <select id="note-cooldown-sec">
+                  <option value="0">Off (no pause)</option>
+                  <option value="45">45s every 3 chunks</option>
+                  <option value="60" selected>60s every 3 chunks</option>
+                  <option value="90">90s every 3 chunks</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="saved-notes-select">Saved Notes</label>
+                <select id="saved-notes-select">
+                  <option value="">(None yet)</option>
+                </select>
+              </div>
+            </div>
+
+            <textarea
+              id="note-custom-instruction"
+              class="llm-textarea"
+              rows="2"
+              placeholder="Optional custom instructions (e.g., summarize key action items and updates; ignore recap)..."
+            ></textarea>
+
+            <div class="row-between llm-options-row">
+              <div class="llm-checkboxes">
+                <label class="checkbox-label">
+                  <input id="note-include-visuals" type="checkbox" checked />
+                  <span>Include visual cues as context</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="note-embed-images" type="checkbox" checked />
+                  <span>Embed images in report</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="note-consolidate" type="checkbox" />
+                  <span>Consolidate chunks</span>
+                </label>
+              </div>
+              <div class="row-gap">
+                <button id="cancel-notes-btn" class="btn btn-danger btn-sm" type="button" hidden>Cancel</button>
+                <button id="generate-notes-btn" class="btn btn-primary btn-sm" type="button">Generate Notes</button>
+              </div>
+            </div>
+
+            <div id="notes-progress-box" class="progress-box" hidden>
+              <div class="row-between">
+                <span id="notes-status-text">Queued...</span>
+                <span id="notes-progress-pct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="notes-progress-fill" class="progress-fill"></div>
+              </div>
+            </div>
+
+            <div id="notes-result-box" class="notes-result-box" hidden>
+              <div class="row-between notes-result-bar">
+                <span id="notes-meta-label" class="muted small"></span>
+                <div class="row-gap">
+                  <button id="copy-notes-btn" class="btn btn-secondary btn-sm" type="button">Copy MD</button>
+                  <button id="export-notes-btn" class="btn btn-primary btn-sm" type="button">Export (.md / .zip)</button>
+                </div>
+              </div>
+              <div id="notes-rendered" class="notes-rendered"></div>
+            </div>
+          </section>
 
           <div id="visual-strip-section" class="visual-strip-section" hidden>
             <div class="row-between visual-strip-header">
@@ -253,12 +355,12 @@
       <div class="srt-grid">
         <section class="card srt-input-card">
           <h3>Generate Subtitles (.srt) from Video or Audio</h3>
-          <p class="muted small">Upload a video from this browser or specify a file already on the Mac server. Uploads, extracted audio &amp; keyframes are stored in <code>./.cache/</code>.</p>
+          <p class="muted small">Upload a video or audio file from this browser or specify a local file on the Mac server. Video keyframes are only extracted later on demand if you translate with visual context.</p>
 
-          <label class="checkbox-label field">
-            <input id="srt-extract-frames" type="checkbox" checked />
-            <span>Extract visual keyframes (<code>ffmpeg</code> scene detection)</span>
-          </label>
+          <div class="field-inline" style="margin-bottom: 12px;">
+            <label for="srt-audio-lang">Spoken Language (reduces noise gibberish)</label>
+            <input id="srt-audio-lang" type="text" placeholder="Auto-detect (or e.g. en, es, ja, hi)" />
+          </div>
 
           <div class="section">
             <label class="section-label">Option A: Upload from Browser</label>
@@ -293,14 +395,94 @@
         <section class="card srt-output-card">
           <div class="transcript-toolbar">
             <div class="toolbar-left">
-              <strong>SRT Output Preview</strong>
+              <strong>SRT Output</strong>
+              <select id="srt-job-select" title="Load a completed SRT job">
+                <option value="">Latest / Current Job</option>
+              </select>
               <span id="srt-filename-badge" class="muted small"></span>
             </div>
             <div class="toolbar-right">
+              <button id="toggle-srt-translate-btn" class="btn btn-secondary btn-sm" type="button" disabled>Translate SRT</button>
               <button id="copy-srt-btn" class="btn btn-secondary btn-sm" type="button" disabled>Copy SRT</button>
               <button id="download-srt-btn" class="btn btn-primary btn-sm" type="button" disabled>Download .srt</button>
             </div>
           </div>
+
+          <section id="srt-translate-panel" class="llm-drawer" hidden>
+            <div class="row-between llm-drawer-head">
+              <strong>Scene-Aware SRT Translation (LLM)</strong>
+              <button id="close-srt-translate-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+            </div>
+            <div class="llm-form-grid">
+              <div class="field-inline">
+                <label for="srt-target-lang">Target Language</label>
+                <input id="srt-target-lang" type="text" placeholder="e.g. Spanish, Hindi, Japanese" />
+              </div>
+              <div class="field-inline">
+                <label for="srt-glossary">Glossary / Context (optional)</label>
+                <input id="srt-glossary" type="text" placeholder="Keep product/proper nouns exact..." />
+              </div>
+              <div class="field-inline">
+                <label for="srt-translate-reasoning">Reasoning</label>
+                <select id="srt-translate-reasoning">
+                  <option value="none" selected>Off (none / 0)</option>
+                  <option value="minimal">Minimal</option>
+                  <option value="low">Low</option>
+                  <option value="medium">Medium</option>
+                </select>
+              </div>
+              <div class="field-inline">
+                <label for="srt-translate-cooldown-sec">Thermal Cooldown</label>
+                <select id="srt-translate-cooldown-sec">
+                  <option value="0">Off (no pause)</option>
+                  <option value="45">45s every 3 batches</option>
+                  <option value="60" selected>60s every 3 batches</option>
+                  <option value="90">90s every 3 batches</option>
+                </select>
+              </div>
+            </div>
+            <div class="row-between llm-options-row">
+              <div class="llm-checkboxes">
+                <label class="checkbox-label">
+                  <input id="srt-translate-visuals" type="checkbox" checked />
+                  <span>Use video frames for scene context (extracts if needed)</span>
+                </label>
+                <label class="checkbox-label">
+                  <input id="srt-translate-bilingual" type="checkbox" />
+                  <span>Bilingual (translated + original)</span>
+                </label>
+              </div>
+              <div class="row-gap">
+                <select id="saved-translations-select" title="Load a saved translation">
+                  <option value="">Saved translations...</option>
+                </select>
+                <button id="cancel-translate-srt-btn" class="btn btn-danger btn-sm" type="button" hidden>Cancel</button>
+                <button id="start-translate-srt-btn" class="btn btn-primary btn-sm" type="button">Translate</button>
+              </div>
+            </div>
+
+            <div id="translate-progress-box" class="progress-box" hidden>
+              <div class="row-between">
+                <span id="translate-status-text">Queued...</span>
+                <span id="translate-progress-pct" class="mono">0%</span>
+              </div>
+              <div class="progress-track">
+                <div id="translate-progress-fill" class="progress-fill"></div>
+              </div>
+            </div>
+
+            <div id="srt-translated-box" class="notes-result-box" hidden>
+              <div class="row-between notes-result-bar">
+                <span id="srt-translated-meta" class="muted small"></span>
+                <div class="row-gap">
+                  <button id="copy-translated-srt-btn" class="btn btn-secondary btn-sm" type="button">Copy Translated SRT</button>
+                  <button id="download-translated-srt-btn" class="btn btn-primary btn-sm" type="button">Download Translated .srt</button>
+                </div>
+              </div>
+              <textarea id="srt-translated-text" class="srt-textarea srt-translated-textarea" readonly placeholder="Translated .srt will appear here..."></textarea>
+            </div>
+          </section>
+
           <textarea id="srt-output-text" class="srt-textarea" readonly placeholder="Generated .srt subtitles will appear here..."></textarea>
           <div id="srt-frames-section" class="visual-strip-section srt-frames-section" hidden>
             <div class="row-between visual-strip-header">

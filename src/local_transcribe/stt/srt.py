@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import shutil
 import subprocess
 import threading
@@ -17,7 +18,7 @@ import numpy as np
 from local_transcribe.config import Settings
 from local_transcribe.storage.cache import format_ms_srt
 from local_transcribe.visual.frames import VisualFrame, read_frame_records
-from local_transcribe.visual.video_frames import extract_video_keyframes
+from local_transcribe.visual.video_frames import extract_video_keyframes, has_video_stream
 
 
 class TranscriberBackend(Protocol):
@@ -43,7 +44,10 @@ class SrtCue:
 class SrtJob:
     job_id: str
     source_name: str
-    extract_frames: bool = True
+    extract_frames: bool = False
+    language: str | None = None
+    source_media_path: str | None = None
+    has_video: bool = False
     status: str = "queued"  # queued | extracting | transcribing | done | error
     progress: float = 0.0
     message: str = "Queued"
@@ -62,6 +66,10 @@ class SrtJob:
             "job_id": self.job_id,
             "source_name": self.source_name,
             "extract_frames": self.extract_frames,
+            "has_video": self.has_video,
+            "can_extract_frames": bool(
+                self.source_media_path and Path(self.source_media_path).is_file()
+            ),
             "status": self.status,
             "progress": round(self.progress, 3),
             "message": self.message,
@@ -248,6 +256,7 @@ def transcribe_wav_to_srt(
     engine: TranscriberBackend,
     settings: Settings,
     *,
+    language: str | None = None,
     on_progress: Callable[[float, str], None] | None = None,
 ) -> str:
     """Transcribe a 16 kHz mono WAV file into formatted `.srt` text."""
@@ -274,7 +283,8 @@ def transcribe_wav_to_srt(
         result = engine.transcribe_array(
             window_audio,
             return_timestamps=True,
-            condition_on_previous_text=True,
+            condition_on_previous_text=False,
+            language=language,
         )
 
         segments = getattr(result, "segments", None) or []
@@ -334,6 +344,7 @@ class SrtJobManager:
         *,
         source_name: str | None = None,
         extract_frames: bool | None = None,
+        language: str | None = None,
     ) -> SrtJob:
         job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         should_extract = (
@@ -341,15 +352,20 @@ class SrtJobManager:
             if extract_frames is None
             else bool(extract_frames)
         )
+        norm_lang = (language or "").strip() or None
         job = SrtJob(
             job_id=job_id,
             source_name=source_name or media_path.name,
             extract_frames=should_extract,
+            language=norm_lang,
+            source_media_path=str(media_path),
+            has_video=has_video_stream(media_path, ffprobe_bin=self.settings.ffprobe_bin),
         )
         with self._lock:
             self._jobs[job_id] = job
             self._active_job_id = job_id
 
+        self._write_job_meta(job)
         thread = threading.Thread(
             target=self._run_job,
             args=(job, media_path),
@@ -360,7 +376,124 @@ class SrtJobManager:
 
     def get_job(self, job_id: str) -> SrtJob | None:
         with self._lock:
-            return self._jobs.get(job_id)
+            job = self._jobs.get(job_id)
+            if job is not None:
+                return job
+        return self._load_job_from_disk(job_id)
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        """List completed/known SRT jobs (in-memory + persisted on disk), newest first."""
+        jobs_by_id: dict[str, SrtJob] = {}
+        if self.settings.jobs_dir.exists():
+            for path in sorted(self.settings.jobs_dir.iterdir(), reverse=True):
+                if not path.is_dir():
+                    continue
+                loaded = self._load_job_from_disk(path.name)
+                if loaded is not None:
+                    jobs_by_id[loaded.job_id] = loaded
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                jobs_by_id[job_id] = job
+        ordered = sorted(
+            jobs_by_id.values(), key=lambda j: j.created_at, reverse=True
+        )
+        return [j.to_dict() for j in ordered]
+
+    def _write_job_meta(self, job: SrtJob) -> None:
+        job_dir = self.settings.jobs_dir / job.job_id
+        job_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "job_id": job.job_id,
+            "source_name": job.source_name,
+            "source_media_path": job.source_media_path,
+            "has_video": job.has_video,
+            "extract_frames": job.extract_frames,
+            "duration_sec": job.duration_sec,
+            "frame_count": job.frame_count,
+            "created_at": job.created_at,
+        }
+        (job_dir / "meta.json").write_text(
+            json.dumps(payload, indent=2), encoding="utf-8"
+        )
+
+    def _load_job_from_disk(self, job_id: str) -> SrtJob | None:
+        job_dir = self.settings.jobs_dir / Path(job_id).name
+        srt_path = job_dir / "output.srt"
+        if not srt_path.is_file():
+            return None
+        meta_path = job_dir / "meta.json"
+        meta: dict[str, Any] = {}
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                meta = {}
+        frames = read_frame_records(job_dir / "frames")
+        return SrtJob(
+            job_id=job_dir.name,
+            source_name=str(meta.get("source_name") or job_dir.name),
+            extract_frames=bool(meta.get("extract_frames", False)),
+            source_media_path=meta.get("source_media_path"),
+            has_video=bool(meta.get("has_video", len(frames) > 0)),
+            status="done",
+            progress=1.0,
+            message=(
+                f"SRT ready ({len(frames)} keyframe(s))" if frames else "SRT ready"
+            ),
+            duration_sec=float(meta.get("duration_sec", 0.0)),
+            srt_path=srt_path,
+            srt_text=srt_path.read_text(encoding="utf-8"),
+            frames_dir=job_dir / "frames" if frames else None,
+            frame_count=len(frames),
+            created_at=str(meta.get("created_at") or ""),
+        )
+
+    def ensure_job_frames(
+        self,
+        job_id: str,
+        *,
+        on_progress: Callable[[float, str], None] | None = None,
+    ) -> list[VisualFrame]:
+        """Return extracted keyframes for a job, extracting lazily if missing and source exists."""
+        job = self.get_job(job_id)
+        if job is None:
+            raise FileNotFoundError(f"SRT job not found: {job_id}")
+        job_dir = self.settings.jobs_dir / job.job_id
+        frames_dir = job_dir / "frames"
+        existing = read_frame_records(frames_dir)
+        if existing:
+            job.frames_dir = frames_dir
+            job.frame_count = len(existing)
+            return existing
+
+        media_str = job.source_media_path
+        if not media_str:
+            return []
+        media_path = Path(media_str)
+        if not media_path.is_file():
+            return []
+
+        frames = extract_video_keyframes(
+            media_path,
+            frames_dir,
+            scene_threshold=self.settings.video_scene_threshold,
+            fallback_interval_sec=self.settings.video_fallback_interval_sec,
+            max_width=self.settings.visual_max_width,
+            jpeg_quality=self.settings.visual_jpeg_quality,
+            change_threshold=self.settings.visual_change_threshold,
+            max_dup_distance=self.settings.visual_dhash_dup_distance,
+            max_frames=self.settings.visual_max_frames_per_session,
+            ffmpeg_bin=self.settings.ffmpeg_bin,
+            ffprobe_bin=self.settings.ffprobe_bin,
+            on_progress=on_progress,
+        )
+        job.frames_dir = frames_dir if frames else None
+        job.frame_count = len(frames)
+        job.extract_frames = bool(frames) or job.extract_frames
+        if frames:
+            job.has_video = True
+        self._write_job_meta(job)
+        return frames
 
     def list_job_frames(self, job_id: str) -> list[VisualFrame]:
         job_dir = self.settings.jobs_dir / Path(job_id).name
@@ -427,6 +560,7 @@ class SrtJobManager:
                 wav_path,
                 self.engine,
                 self.settings,
+                language=job.language,
                 on_progress=on_progress,
             )
             srt_path.write_text(srt_text, encoding="utf-8")
@@ -439,6 +573,7 @@ class SrtJobManager:
                 if job.extract_frames and job.frame_count > 0
                 else "SRT ready"
             )
+            self._write_job_meta(job)
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)

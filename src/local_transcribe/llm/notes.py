@@ -1,0 +1,527 @@
+"""Serial rolling-context Markdown notes and summary pipeline for transcripts + visual cues."""
+
+from __future__ import annotations
+
+import re
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from local_transcribe.config import Settings
+from local_transcribe.llm.chunker import (
+    NoteChunk,
+    build_note_chunks,
+    estimate_tokens,
+    format_segment_line,
+)
+from local_transcribe.llm.client import (
+    OpenAICompatClient,
+    cooperative_cooldown,
+    encode_image_data_url,
+)
+from local_transcribe.storage.cache import TranscriptSegment, format_ms_clock
+from local_transcribe.visual.frames import VisualFrame
+
+NOTE_PRESETS: dict[str, dict[str, str]] = {
+    "detailed": {
+        "label": "Detailed Structured Notes",
+        "instruction": (
+            "Create thorough, well-structured Markdown notes covering every topic, explanation, "
+            "example, and technical detail discussed. Group related points under clear headings."
+        ),
+    },
+    "class_notes": {
+        "label": "Class / Study Notes",
+        "instruction": (
+            "Create comprehensive study notes covering all concepts, definitions, workflows, "
+            "and explanations taught in order. Skip casual banter, greetings, or brief recap."
+        ),
+    },
+    "summary": {
+        "label": "Executive Summary & Updates",
+        "instruction": (
+            "Summarize the main objectives, key updates, important findings, and outcomes "
+            "concisely using crisp headings and bullet points."
+        ),
+    },
+    "actions": {
+        "label": "Action Items & Decisions",
+        "instruction": (
+            "Extract all concrete action items (include owner and timeline only if explicitly stated), "
+            "decisions agreed upon, and unresolved open questions."
+        ),
+    },
+}
+
+_MARKER_RE = re.compile(
+    r"!\[[^\]]*\]\((?:\[\[)?(V\d+)(?:\]\])?\)|\[\[(V\d+)\]\]"
+)
+_MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+
+
+class PipelineCancelled(RuntimeError):
+    """Raised when a running LLM pipeline is cancelled cooperatively."""
+
+
+@dataclass
+class NotesPipelineResult:
+    markdown: str
+    chunk_count: int
+    referenced_frames: list[str] = field(default_factory=list)
+    chunk_summaries: list[str] = field(default_factory=list)
+    consolidated: bool = False
+
+
+def resolve_instruction(preset: str, custom_instruction: str) -> str:
+    """Resolve user instruction from preset + optional custom prompt."""
+    custom = (custom_instruction or "").strip()
+    preset_info = NOTE_PRESETS.get(preset)
+    if preset == "custom":
+        return custom or NOTE_PRESETS["detailed"]["instruction"]
+    base = preset_info["instruction"] if preset_info else NOTE_PRESETS["detailed"]["instruction"]
+    if custom:
+        return f"{base}\nAdditional user requirement: {custom}"
+    return base
+
+
+def resolve_visual_markers(
+    markdown_text: str,
+    alias_lookup: dict[str, VisualFrame],
+    *,
+    embed_images: bool,
+) -> tuple[str, list[str]]:
+    """Replace `[[V#]]` markers with deterministic `frames/<file>` links or strip cleanly."""
+    referenced: list[str] = []
+    valid_paths = {f"frames/{frame.filename}": frame.filename for frame in alias_lookup.values()}
+
+    def _replace_marker(match: re.Match[str]) -> str:
+        alias = match.group(1) or match.group(2)
+        frame = alias_lookup.get(alias)
+        if frame is None or not embed_images:
+            return ""
+        rel_path = f"frames/{frame.filename}"
+        if frame.filename not in referenced:
+            referenced.append(frame.filename)
+        clock = format_ms_clock(frame.timestamp_ms)
+        return f"\n\n![Visual Cue at {clock}]({rel_path})\n\n"
+
+    cleaned = _MARKER_RE.sub(_replace_marker, markdown_text)
+
+    # Strip any fabricated Markdown image links not pointing to real session frames
+    def _validate_md_image(match: re.Match[str]) -> str:
+        url = match.group(2).strip()
+        if embed_images and url in valid_paths:
+            fname = valid_paths[url]
+            if fname not in referenced:
+                referenced.append(fname)
+            return match.group(0)
+        return ""
+
+    cleaned = _MD_IMAGE_RE.sub(_validate_md_image, cleaned)
+    # Collapse excessive blank lines created by stripped tags
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    return cleaned, referenced
+
+
+def _build_chunk_messages(
+    chunk: NoteChunk,
+    *,
+    total_chunks: int,
+    instruction: str,
+    prior_summary: str,
+    frames_dir: Path | None,
+    include_visuals: bool,
+    embed_images: bool,
+    settings: Settings,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Build chronological OpenAI chat messages for a single chunk."""
+    has_attached_images = bool(
+        include_visuals
+        and frames_dir is not None
+        and chunk.frame_aliases
+    )
+
+    rules = [
+        "You produce accurate, well-structured Markdown notes from a transcript.",
+        "STRICT GROUNDING: Use ONLY facts, names, technical terms, numbers, and decisions explicitly present in the transcript text or clearly visible in attached Visual Cues.",
+        "Do NOT invent or extrapolate anything that is not directly supported. If speech is ambiguous or incomplete, omit or mark [unclear].",
+        f"User Goal / Formatting Instruction: {instruction}",
+    ]
+    if total_chunks > 1 and chunk.chunk_index > 1:
+        rules.append(
+            "This is a continuation chunk. Use the Prior Context Summary only to keep terminology and pronouns consistent; do NOT repeat topics already summarized there."
+        )
+
+    if has_attached_images:
+        if embed_images:
+            rules.append(
+                "VISUAL MARKERS: Attached images are labeled [[V1]], [[V2]], etc. When an image directly clarifies a slide, diagram, code, or topic in your notes, place its exact tag (e.g. [[V1]]) on its own blank line directly under that point. Never invent tags or filenames; skip tags for redundant or unclear images."
+            )
+        else:
+            rules.append(
+                "Attached Visual Cues are provided for factual context only (slides, names, diagrams). Do NOT output any [[V#]] markers or Markdown image links."
+            )
+    else:
+        rules.append("Do NOT output any image links or [[V#]] markers.")
+
+    system_msg = "\n".join(f"- {r}" for r in rules)
+
+    header_lines = [
+        f"Chunk {chunk.chunk_index} of {total_chunks} "
+        f"(Time range {format_ms_clock(chunk.start_ms)} - {format_ms_clock(chunk.end_ms)})."
+    ]
+    if prior_summary.strip():
+        header_lines.append(
+            f"Prior Context Summary (already covered — do not repeat):\n{prior_summary.strip()}"
+        )
+    header_lines.append("Chronological Transcript & Visual Timeline:")
+
+    # Build chronological interleaved parts (or plain string if no images attached)
+    content_parts: list[dict[str, Any]] = []
+    text_buffer: list[str] = ["\n".join(header_lines)]
+    actually_used_images = False
+
+    def _flush_text() -> None:
+        nonlocal text_buffer
+        joined = "\n".join(line for line in text_buffer if line).strip()
+        if joined:
+            content_parts.append({"type": "text", "text": joined})
+        text_buffer = []
+
+    for ev in chunk.events:
+        if ev.kind == "segment" and ev.segment is not None:
+            text_buffer.append(format_segment_line(ev.segment))
+        elif ev.kind == "frame" and ev.frame is not None and has_attached_images and frames_dir:
+            img_path = frames_dir / ev.frame.filename
+            if not img_path.is_file():
+                continue
+            alias = chunk.alias_for_frame_id(ev.frame.frame_id)
+            clock = format_ms_clock(ev.frame.timestamp_ms)
+            if embed_images and alias:
+                label = f"[Visual Cue [[{alias}]] at {clock} | {ev.frame.trigger}]"
+            else:
+                label = f"[Visual Cue at {clock} | {ev.frame.trigger}]"
+            text_buffer.append(label)
+            _flush_text()
+            data_url = encode_image_data_url(
+                img_path,
+                max_width=settings.llm_image_max_width,
+                jpeg_quality=settings.visual_jpeg_quality,
+            )
+            content_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+            actually_used_images = True
+
+    _flush_text()
+
+    if not actually_used_images:
+        plain_text = "\n\n".join(p["text"] for p in content_parts)
+        return (
+            [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": plain_text},
+            ],
+            False,
+        )
+
+    return (
+        [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": content_parts},
+        ],
+        True,
+    )
+
+
+def _summarize_for_carryover(
+    client: OpenAICompatClient,
+    note_markdown: str,
+    *,
+    prior_summary: str,
+    reasoning_effort: str,
+) -> str:
+    """Compress the newly generated chunk note into a tight 2-3 line carryover context brief."""
+    system_msg = (
+        "Write a compact 2-3 sentence rolling summary of what topics, entities, and decisions "
+        "were just covered so the next transcript chunk has continuity. "
+        "Include only facts present in the text. No headings, no bullet lists, no image links."
+    )
+    user_parts: list[str] = []
+    if prior_summary.strip():
+        user_parts.append(f"Earlier summary:\n{prior_summary.strip()}")
+    user_parts.append(f"Latest chunk notes:\n{note_markdown.strip()}")
+    return client.chat_completion(
+        [
+            {"role": "system", "content": system_msg},
+            {"role": "user", "content": "\n\n".join(user_parts)},
+        ],
+        temperature=0.1,
+        max_tokens=180,
+        reasoning_effort=reasoning_effort,
+        use_vision=False,
+    ).strip()
+
+
+def _consolidate_notes_budget_safe(
+    client: OpenAICompatClient,
+    section_notes: list[str],
+    *,
+    instruction: str,
+    embed_images: bool,
+    valid_frame_map: dict[str, VisualFrame],
+    settings: Settings,
+    reasoning_effort: str,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[str], None] | None = None,
+) -> tuple[str, list[str]]:
+    """Consolidate section notes into one cohesive document, using tree-reduce if over context."""
+    single_budget = max(
+        1024,
+        settings.llm_context_tokens - settings.llm_reserved_output_tokens - 900,
+    )
+
+    def _merge_pass(items: list[str], *, final_pass: bool) -> str:
+        joined = "\n\n---\n\n".join(
+            f"[Section {idx}]\n{txt}" for idx, txt in enumerate(items, start=1)
+        )
+        link_rule = (
+            "Preserve any relevant Markdown image links ![Visual Cue ...](frames/...) verbatim; do not invent new ones."
+            if embed_images
+            else "Do NOT include any Markdown image links."
+        )
+        goal = (
+            f"Combine these chronological section notes into one clean, non-redundant final Markdown document matching: {instruction}"
+            if final_pass
+            else "Condense these section notes into a cohesive intermediate Markdown synthesis keeping all concrete facts, decisions, and valid image links."
+        )
+        system_msg = "\n".join(
+            [
+                goal,
+                "STRICT GROUNDING: Never invent new information beyond what is in the section notes.",
+                link_rule,
+            ]
+        )
+        return client.chat_completion(
+            [
+                {"role": "system", "content": system_msg},
+                {"role": "user", "content": joined},
+            ],
+            temperature=settings.llm_temperature,
+            max_tokens=settings.llm_reserved_output_tokens,
+            reasoning_effort=reasoning_effort,
+            use_vision=False,
+        ).strip()
+
+    working = list(section_notes)
+    round_num = 0
+    while len(working) > 1:
+        if cancel_event and cancel_event.is_set():
+            raise PipelineCancelled("Notes job cancelled by user.")
+        combined = "\n\n---\n\n".join(working)
+        if estimate_tokens(combined) <= single_budget:
+            break
+
+        round_num += 1
+        if on_progress:
+            on_progress(f"Tree-reducing long section notes (round {round_num})...")
+        grouped: list[list[str]] = []
+        cur_group: list[str] = []
+        cur_tok = 0
+        for item in working:
+            item_tok = estimate_tokens(item) + 12
+            if cur_group and cur_tok + item_tok > single_budget:
+                grouped.append(cur_group)
+                cur_group = [item]
+                cur_tok = item_tok
+            else:
+                cur_group.append(item)
+                cur_tok += item_tok
+        if cur_group:
+            grouped.append(cur_group)
+
+        # Ensure strict progress even if a single group didn't split smaller
+        if len(grouped) == len(working) and len(grouped) > 1:
+            grouped = [working[i : i + 2] for i in range(0, len(working), 2)]
+
+        next_working: list[str] = []
+        for grp in grouped:
+            if cancel_event and cancel_event.is_set():
+                raise PipelineCancelled("Notes job cancelled by user.")
+            if len(grp) == 1:
+                next_working.append(grp[0])
+            else:
+                next_working.append(_merge_pass(grp, final_pass=False))
+        working = next_working
+
+    if cancel_event and cancel_event.is_set():
+        raise PipelineCancelled("Notes job cancelled by user.")
+    merged_raw = _merge_pass(working, final_pass=True) if len(working) > 1 else working[0]
+    cleaned, referenced = resolve_visual_markers(
+        merged_raw, valid_frame_map, embed_images=embed_images
+    )
+    return cleaned, referenced
+
+
+def run_notes_pipeline(
+    client: OpenAICompatClient,
+    settings: Settings,
+    segments: list[TranscriptSegment],
+    frames: list[VisualFrame],
+    *,
+    frames_dir: Path | None,
+    preset: str = "detailed",
+    custom_instruction: str = "",
+    include_visuals: bool = True,
+    embed_images: bool = True,
+    consolidate: bool = False,
+    reasoning_effort: str | None = None,
+    cooldown_every_n: int | None = None,
+    cooldown_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+    on_progress: Callable[[float, int, int, str], None] | None = None,
+) -> NotesPipelineResult:
+    """Generate grounded Markdown notes sequentially across budgeted chronological chunks."""
+    if not segments:
+        raise ValueError("Transcript has no segments to summarize.")
+
+    effective_visuals = bool(include_visuals and settings.llm_enable_vision and frames and frames_dir)
+    effective_embed = bool(effective_visuals and embed_images)
+    effort = (
+        settings.llm_notes_reasoning_effort
+        if reasoning_effort is None
+        else reasoning_effort
+    )
+    instruction = resolve_instruction(preset, custom_instruction)
+    eff_cooldown_n = (
+        settings.llm_cooldown_every_n_batches
+        if cooldown_every_n is None
+        else max(0, int(cooldown_every_n))
+    )
+    eff_cooldown_sec = (
+        settings.llm_cooldown_sec
+        if cooldown_sec is None
+        else max(0.0, float(cooldown_sec))
+    )
+
+    chunks = build_note_chunks(
+        segments,
+        frames if effective_visuals else [],
+        context_tokens=settings.llm_context_tokens,
+        reserved_output_tokens=settings.llm_reserved_output_tokens,
+        tokens_per_image=settings.llm_tokens_per_image,
+        max_images_per_chunk=settings.llm_max_images_per_chunk,
+        include_visuals=effective_visuals,
+    )
+    if not chunks:
+        raise ValueError("No valid transcript content found in this session.")
+
+    total_chunks = len(chunks)
+    total_steps = total_chunks + (max(0, total_chunks - 1)) + (1 if (consolidate and total_chunks > 1) else 0)
+    completed_steps = 0
+
+    def _report(msg: str) -> None:
+        if on_progress:
+            frac = min(0.99, completed_steps / float(max(1, total_steps)))
+            on_progress(frac, completed_steps, total_steps, msg)
+
+    prior_summary = ""
+    chunk_notes: list[str] = []
+    chunk_summaries: list[str] = []
+    all_referenced: list[str] = []
+    all_alias_frames: dict[str, VisualFrame] = {}
+
+    for chunk in chunks:
+        if cancel_event and cancel_event.is_set():
+            raise PipelineCancelled("Notes job cancelled by user.")
+
+        _report(f"Writing notes for chunk {chunk.chunk_index}/{total_chunks}...")
+        messages, used_vision = _build_chunk_messages(
+            chunk,
+            total_chunks=total_chunks,
+            instruction=instruction,
+            prior_summary=prior_summary,
+            frames_dir=frames_dir,
+            include_visuals=effective_visuals,
+            embed_images=effective_embed,
+            settings=settings,
+        )
+        raw_note = client.chat_completion(
+            messages,
+            temperature=settings.llm_temperature,
+            max_tokens=settings.llm_reserved_output_tokens,
+            reasoning_effort=effort,
+            use_vision=used_vision,
+        )
+
+        alias_map = {fa.alias: fa.frame for fa in chunk.frame_aliases}
+        all_alias_frames.update(alias_map)
+        resolved_note, refs = resolve_visual_markers(
+            raw_note, alias_map, embed_images=effective_embed
+        )
+        for fname in refs:
+            if fname not in all_referenced:
+                all_referenced.append(fname)
+        chunk_notes.append(resolved_note)
+        completed_steps += 1
+
+        if chunk.chunk_index < total_chunks:
+            if cancel_event and cancel_event.is_set():
+                raise PipelineCancelled("Notes job cancelled by user.")
+            _report(f"Summarizing chunk {chunk.chunk_index}/{total_chunks} for carryover...")
+            prior_summary = _summarize_for_carryover(
+                client,
+                resolved_note,
+                prior_summary=prior_summary,
+                reasoning_effort=effort,
+            )
+            chunk_summaries.append(prior_summary)
+            completed_steps += 1
+
+            if (
+                eff_cooldown_n > 0
+                and eff_cooldown_sec > 0
+                and chunk.chunk_index % eff_cooldown_n == 0
+            ):
+                ok = cooperative_cooldown(
+                    eff_cooldown_sec,
+                    cancel_event=cancel_event,
+                    on_tick=lambda rem: _report(
+                        f"Thermal cooldown ({rem}s remaining after chunk {chunk.chunk_index}/{total_chunks})..."
+                    ),
+                )
+                if not ok:
+                    raise PipelineCancelled("Notes job cancelled by user.")
+
+    did_consolidate = False
+    if consolidate and total_chunks > 1:
+        _report("Consolidating section notes into final summary...")
+        final_md, final_refs = _consolidate_notes_budget_safe(
+            client,
+            chunk_notes,
+            instruction=instruction,
+            embed_images=effective_embed,
+            valid_frame_map=all_alias_frames,
+            settings=settings,
+            reasoning_effort=effort,
+            cancel_event=cancel_event,
+            on_progress=lambda m: _report(m),
+        )
+        all_referenced = final_refs
+        did_consolidate = True
+        completed_steps += 1
+    else:
+        if total_chunks == 1:
+            final_md = chunk_notes[0]
+        else:
+            final_md = "\n\n".join(chunk_notes).strip()
+
+    if on_progress:
+        on_progress(1.0, total_steps, total_steps, "Notes ready")
+
+    return NotesPipelineResult(
+        markdown=final_md,
+        chunk_count=total_chunks,
+        referenced_frames=all_referenced,
+        chunk_summaries=chunk_summaries,
+        consolidated=did_consolidate,
+    )

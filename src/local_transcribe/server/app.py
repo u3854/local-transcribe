@@ -29,6 +29,9 @@ from local_transcribe.audio.server_capture import (
     sc_helper_status,
 )
 from local_transcribe.config import Settings, get_settings
+from local_transcribe.llm.client import OpenAICompatClient
+from local_transcribe.llm.jobs import LlmJobManager
+from local_transcribe.llm.notes import NOTE_PRESETS
 from local_transcribe.storage.cache import (
     CacheManager,
     ClearScope,
@@ -59,12 +62,35 @@ class ClearCacheRequest(BaseModel):
 class LocalSrtRequest(BaseModel):
     path: str
     extract_frames: bool | None = None
+    language: str | None = None
 
 
 class VisualTarget(BaseModel):
     target_type: Literal["window", "display"] = "display"
     target_id: int = 0
     label: str = "Primary Display"
+
+
+class NotesGenerateRequest(BaseModel):
+    preset: str = "detailed"
+    custom_instruction: str = ""
+    include_visuals: bool = True
+    embed_images: bool = True
+    consolidate: bool = False
+    reasoning_effort: str | None = None
+    cooldown_every_n: int | None = None
+    cooldown_sec: float | None = None
+
+
+class SrtTranslateRequest(BaseModel):
+    target_language: str
+    include_visuals: bool = True
+    bilingual: bool = False
+    glossary: str = ""
+    batch_size: int | None = None
+    reasoning_effort: str | None = None
+    cooldown_every_n: int | None = None
+    cooldown_sec: float | None = None
 
 
 class LiveSession:
@@ -994,6 +1020,7 @@ def create_app(
     settings: Settings | None = None,
     *,
     engine: WhisperEngine | None = None,
+    llm_client: OpenAICompatClient | None = None,
     preload: bool = False,
 ) -> FastAPI:
     """Build and configure the FastAPI application."""
@@ -1004,6 +1031,19 @@ def create_app(
     whisper_engine = engine or WhisperEngine(cfg)
     coordinator = LiveCoordinator(cfg, cache, whisper_engine)
     srt_manager = SrtJobManager(cfg, whisper_engine)
+    resolved_llm_client = llm_client or OpenAICompatClient(cfg)
+
+    def _unload_whisper_if_idle() -> None:
+        if not coordinator.active_session_ids and whisper_engine.status().get("loaded"):
+            whisper_engine.unload()
+
+    llm_manager = LlmJobManager(
+        cfg,
+        cache,
+        srt_manager,
+        client=resolved_llm_client,
+        on_before_heavy_llm=_unload_whisper_if_idle,
+    )
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -1019,6 +1059,7 @@ def create_app(
     app.state.engine = whisper_engine
     app.state.coordinator = coordinator
     app.state.srt_manager = srt_manager
+    app.state.llm_manager = llm_manager
 
     if STATIC_DIR.is_dir():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -1230,6 +1271,7 @@ def create_app(
     async def upload_for_srt(
         file: UploadFile = File(...),
         extract_frames: bool | None = Form(default=None),
+        language: str | None = Form(default=None),
     ):
         safe_name = Path(file.filename or "upload.mp4").name
         dest_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{safe_name}"
@@ -1256,6 +1298,7 @@ def create_app(
             dest_path,
             source_name=safe_name,
             extract_frames=extract_frames,
+            language=language,
         )
         return job.to_dict()
 
@@ -1268,6 +1311,7 @@ def create_app(
             media_path,
             source_name=media_path.name,
             extract_frames=req.extract_frames,
+            language=req.language,
         )
         return job.to_dict()
 
@@ -1309,6 +1353,135 @@ def create_app(
             job.srt_path,
             media_type="application/x-subrip",
             filename=f"{stem}.srt",
+        )
+
+    # --- Phase 2 LLM: Status, Session Notes & SRT Translation ---
+
+    @app.get("/api/llm/status")
+    async def get_llm_status():
+        health = await asyncio.to_thread(resolved_llm_client.check_health)
+        return {
+            **health,
+            "context_tokens": cfg.llm_context_tokens,
+            "reserved_output_tokens": cfg.llm_reserved_output_tokens,
+            "enable_vision": cfg.llm_enable_vision,
+            "notes_reasoning_effort": cfg.llm_notes_reasoning_effort,
+            "translate_reasoning_effort": cfg.llm_translate_reasoning_effort,
+            "presets": [
+                {"id": pid, "label": info["label"], "instruction": info["instruction"]}
+                for pid, info in NOTE_PRESETS.items()
+            ],
+        }
+
+    @app.get("/api/llm/jobs/{llm_job_id}")
+    async def get_llm_job(llm_job_id: str):
+        job = llm_manager.get_job(llm_job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="LLM job not found")
+        return job.to_dict()
+
+    @app.post("/api/llm/jobs/{llm_job_id}/cancel")
+    async def cancel_llm_job(llm_job_id: str):
+        job = llm_manager.cancel_job(llm_job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="LLM job not found")
+        return job.to_dict()
+
+    @app.post("/api/sessions/{session_id}/notes")
+    async def start_session_notes(session_id: str, req: NotesGenerateRequest):
+        try:
+            job = llm_manager.start_notes_job(
+                session_id,
+                preset=req.preset,
+                custom_instruction=req.custom_instruction,
+                include_visuals=req.include_visuals,
+                embed_images=req.embed_images,
+                consolidate=req.consolidate,
+                reasoning_effort=req.reasoning_effort,
+                cooldown_every_n=req.cooldown_every_n,
+                cooldown_sec=req.cooldown_sec,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return job.to_dict()
+
+    @app.get("/api/sessions/{session_id}/notes")
+    async def list_session_notes(session_id: str):
+        try:
+            return {"notes": cache.list_session_notes(session_id)}
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+    @app.get("/api/sessions/{session_id}/notes/{note_id}/export")
+    async def export_session_note(session_id: str, note_id: str):
+        try:
+            note = cache.get_session_note(session_id, note_id)
+            if note.get("referenced_frames"):
+                zip_bytes = await asyncio.to_thread(
+                    cache.export_session_note_zip, session_id, note_id
+                )
+                return Response(
+                    content=zip_bytes,
+                    media_type="application/zip",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="notes_{session_id}.zip"'
+                    },
+                )
+            return PlainTextResponse(
+                str(note.get("markdown", "")),
+                headers={
+                    "Content-Disposition": f'attachment; filename="notes_{session_id}.md"'
+                },
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Note not found")
+
+    @app.get("/api/srt/jobs")
+    async def list_srt_jobs():
+        return {"jobs": srt_manager.list_jobs()}
+
+    @app.post("/api/srt/jobs/{job_id}/translate")
+    async def start_srt_translation(job_id: str, req: SrtTranslateRequest):
+        try:
+            job = llm_manager.start_translate_job(
+                job_id,
+                target_language=req.target_language,
+                include_visuals=req.include_visuals,
+                bilingual=req.bilingual,
+                glossary=req.glossary,
+                batch_size=req.batch_size,
+                reasoning_effort=req.reasoning_effort,
+                cooldown_every_n=req.cooldown_every_n,
+                cooldown_sec=req.cooldown_sec,
+            )
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Completed SRT job not found")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        return job.to_dict()
+
+    @app.get("/api/srt/jobs/{job_id}/translations")
+    async def list_srt_translations(job_id: str):
+        return {"translations": cache.list_srt_translations(job_id)}
+
+    @app.get("/api/srt/jobs/{job_id}/translations/{trans_id}/download")
+    async def download_srt_translation(job_id: str, trans_id: str):
+        try:
+            path, meta = cache.get_srt_translation_path(job_id, trans_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Translation not found")
+        job = srt_manager.get_job(job_id)
+        stem = Path(job.source_name).stem if job else job_id
+        lang_slug = "".join(
+            ch.lower() if ch.isalnum() else "_"
+            for ch in str(meta.get("target_language", "translated"))
+        ).strip("_") or "translated"
+        return FileResponse(
+            path,
+            media_type="application/x-subrip",
+            filename=f"{stem}.{lang_slug}.srt",
         )
 
     @app.websocket("/ws/live")

@@ -55,6 +55,17 @@ const state = {
     activeJobId: null,
     pollTimer: null,
   },
+  llm: {
+    activeNotesJobId: null,
+    notesPollTimer: null,
+    currentNote: null,
+    savedNotes: [],
+    activeTranslateJobId: null,
+    translatePollTimer: null,
+    currentTranslation: null,
+    savedTranslations: [],
+    srtJobs: [],
+  },
 };
 
 const $ = (id) => document.getElementById(id);
@@ -126,6 +137,7 @@ async function init() {
   await refreshStatus();
   await refreshDevices();
   await refreshSessions();
+  await refreshSrtJobs();
   connectWebSocket();
   updateCaptureModeUI();
 }
@@ -146,7 +158,26 @@ async function loadConfig() {
     if (cfg.visual) {
       state.visual.mode = cfg.visual.mode_default || "change";
       $("visual-mode-select").value = state.visual.mode;
-      $("srt-extract-frames").checked = Boolean(cfg.visual.srt_extract_frames_default ?? true);
+    }
+    if (cfg.llm) {
+      if (cfg.llm.notes_reasoning_effort && [...$("note-reasoning-effort").options].some((o) => o.value === cfg.llm.notes_reasoning_effort)) {
+        $("note-reasoning-effort").value = cfg.llm.notes_reasoning_effort;
+      }
+      if (cfg.llm.translate_reasoning_effort && [...$("srt-translate-reasoning").options].some((o) => o.value === cfg.llm.translate_reasoning_effort)) {
+        $("srt-translate-reasoning").value = cfg.llm.translate_reasoning_effort;
+      }
+      if (cfg.llm.cooldown_sec !== undefined) {
+        const cdStr = String(Math.round(cfg.llm.cooldown_sec));
+        if ([...$("note-cooldown-sec").options].some((o) => o.value === cdStr)) {
+          $("note-cooldown-sec").value = cdStr;
+        }
+        if ([...$("srt-translate-cooldown-sec").options].some((o) => o.value === cdStr)) {
+          $("srt-translate-cooldown-sec").value = cdStr;
+        }
+      }
+    }
+    if (cfg.language) {
+      $("srt-audio-lang").value = cfg.language;
     }
   } catch (err) {
     showToast(`Failed to load config: ${err.message}`, true);
@@ -332,6 +363,9 @@ async function loadSessionData(sessionId, { intoLiveView = false } = {}) {
   }
   renderTranscript();
   renderLiveVisualStrip();
+  if (!$("notes-panel").hidden) {
+    await refreshSessionNotes(sessionId);
+  }
 }
 
 async function refreshSessions() {
@@ -1252,8 +1286,11 @@ async function startUploadSrt() {
   if (!file) return;
   const form = new FormData();
   form.append("file", file);
-  form.append("extract_frames", String($("srt-extract-frames").checked));
+  form.append("extract_frames", "false");
+  const lang = $("srt-audio-lang").value.trim();
+  if (lang) form.append("language", lang);
   $("upload-srt-btn").disabled = true;
+  $("toggle-srt-translate-btn").disabled = true;
   $("srt-frames-section").hidden = true;
   $("srt-progress-box").hidden = false;
   $("srt-status-text").textContent = "Uploading to ./.cache/uploads/...";
@@ -1277,7 +1314,8 @@ async function startLocalSrt() {
     showToast("Enter a server file path first.", true);
     return;
   }
-  const extract_frames = $("srt-extract-frames").checked;
+  const lang = $("srt-audio-lang").value.trim() || null;
+  $("toggle-srt-translate-btn").disabled = true;
   $("srt-frames-section").hidden = true;
   $("srt-progress-box").hidden = false;
   $("srt-status-text").textContent = "Starting local SRT job...";
@@ -1285,7 +1323,7 @@ async function startLocalSrt() {
     const res = await fetch("/api/srt/local", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path, extract_frames }),
+      body: JSON.stringify({ path, extract_frames: false, language: lang }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Failed to start SRT job");
@@ -1311,21 +1349,8 @@ function pollSrtJob(jobId) {
       if (job.status === "done") {
         clearInterval(state.srt.pollTimer);
         state.srt.pollTimer = null;
-        $("srt-output-text").value = job.srt_text || "";
-        $("srt-filename-badge").textContent = job.source_name;
-        $("copy-srt-btn").disabled = !job.srt_text;
-        $("download-srt-btn").disabled = !job.has_output;
-        $("upload-srt-btn").disabled = !state.srt.selectedFile;
-        if (job.frame_count > 0) {
-          const fres = await fetch(`/api/srt/jobs/${encodeURIComponent(jobId)}/frames`);
-          if (fres.ok) {
-            const fdata = await fres.json();
-            const frames = fdata.frames || [];
-            $("srt-frame-count").textContent = String(frames.length);
-            $("srt-frames-section").hidden = frames.length === 0;
-            renderFrameStrip($("srt-frames-strip"), frames);
-          }
-        }
+        await applyLoadedSrtJob(job);
+        await refreshSrtJobs();
         refreshStatus();
         showToast("SRT generation complete!");
       } else if (job.status === "error") {
@@ -1341,6 +1366,440 @@ function pollSrtJob(jobId) {
 
   check();
   state.srt.pollTimer = setInterval(check, 800);
+}
+
+async function applyLoadedSrtJob(job) {
+  state.srt.activeJobId = job.job_id;
+  $("srt-output-text").value = job.srt_text || "";
+  $("srt-filename-badge").textContent = job.source_name || "";
+  $("copy-srt-btn").disabled = !job.srt_text;
+  $("download-srt-btn").disabled = !job.has_output;
+  $("upload-srt-btn").disabled = !state.srt.selectedFile;
+  $("toggle-srt-translate-btn").disabled = !job.srt_text;
+
+  if (job.frame_count > 0) {
+    const fres = await fetch(`/api/srt/jobs/${encodeURIComponent(job.job_id)}/frames`);
+    if (fres.ok) {
+      const fdata = await fres.json();
+      const frames = fdata.frames || [];
+      $("srt-frame-count").textContent = String(frames.length);
+      $("srt-frames-section").hidden = frames.length === 0;
+      renderFrameStrip($("srt-frames-strip"), frames);
+    }
+  } else {
+    $("srt-frames-section").hidden = true;
+  }
+  await refreshSrtTranslations(job.job_id);
+}
+
+async function refreshSrtJobs() {
+  try {
+    const res = await fetch("/api/srt/jobs");
+    if (!res.ok) return;
+    const data = await res.json();
+    const jobs = data.jobs || [];
+    state.llm.srtJobs = jobs;
+    const sel = $("srt-job-select");
+    const prev = state.srt.activeJobId || sel.value;
+    sel.innerHTML = '<option value="">Select completed SRT...</option>';
+    for (const j of jobs) {
+      const opt = document.createElement("option");
+      opt.value = j.job_id;
+      opt.textContent = `${j.source_name} (${j.created_at || j.job_id})`;
+      sel.appendChild(opt);
+    }
+    if (prev && [...sel.options].some((o) => o.value === prev)) {
+      sel.value = prev;
+    } else if (jobs.length > 0 && !state.srt.activeJobId) {
+      sel.value = jobs[0].job_id;
+      await applyLoadedSrtJob(jobs[0]);
+    }
+  } catch {
+    // Ignore SRT job list failures
+  }
+}
+
+/* --- Phase 2: LLM Status, Notes & SRT Translation --- */
+async function checkLlmStatus({ silent = false } = {}) {
+  const pill = $("llm-status-pill");
+  try {
+    const res = await fetch("/api/llm/status");
+    const data = await res.json();
+    if (data.reachable) {
+      const activeModel = (data.available_models && data.available_models[0]) || data.configured_model;
+      pill.textContent = `LLM ready (${activeModel})`;
+      pill.className = "pill";
+      if (!silent) showToast(`Connected to LLM: ${activeModel}`);
+    } else {
+      pill.textContent = "LLM unreachable";
+      pill.className = "pill pill-muted";
+      if (!silent) showToast(data.error || "LLM endpoint unreachable", true);
+    }
+  } catch (err) {
+    pill.textContent = "LLM error";
+    pill.className = "pill pill-muted";
+    if (!silent) showToast(`LLM status error: ${err.message}`, true);
+  }
+}
+
+function activeNotesTargetSessionId() {
+  if (state.viewingSessionId && state.viewingSessionId !== "__live__") {
+    return state.viewingSessionId;
+  }
+  return state.live.session?.session_id || state.live.lastSessionId || null;
+}
+
+async function refreshSessionNotes(sessionId) {
+  const sel = $("saved-notes-select");
+  sel.innerHTML = '<option value="">(None yet)</option>';
+  state.llm.savedNotes = [];
+  if (!sessionId || sessionId === "__live__") {
+    $("notes-result-box").hidden = true;
+    state.llm.currentNote = null;
+    return;
+  }
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/notes`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const notes = data.notes || [];
+    state.llm.savedNotes = notes;
+    for (const n of notes) {
+      const opt = document.createElement("option");
+      opt.value = n.note_id;
+      opt.textContent = `${n.created_at} (${n.preset})`;
+      sel.appendChild(opt);
+    }
+    if (notes.length > 0) {
+      sel.value = notes[0].note_id;
+      displayNoteResult(notes[0]);
+    } else {
+      $("notes-result-box").hidden = true;
+      state.llm.currentNote = null;
+    }
+  } catch {
+    // Ignore saved note load failure
+  }
+}
+
+function escapeHtmlSafe(text) {
+  return String(text || "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;");
+}
+
+function formatInlineMarkdown(escapedLine, sessionId) {
+  let out = escapedLine;
+  // Render ![alt](frames/filename.jpg) directly from session frames endpoint
+  out = out.replace(/!\[([^\]]*)\]\((frames\/[^)\s]+)\)/g, (_m, alt, relPath) => {
+    const fname = relPath.replace(/^frames\//, "");
+    const src = `/api/sessions/${encodeURIComponent(sessionId)}/frames/${encodeURIComponent(fname)}`;
+    return `<figure class="notes-inline-figure"><img class="notes-inline-img" src="${src}" alt="${alt}" data-fname="${fname}" data-caption="${alt}" /><figcaption class="muted small">${alt}</figcaption></figure>`;
+  });
+  out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
+  out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  return out;
+}
+
+function renderNotesMarkdown(markdown, sessionId) {
+  const container = $("notes-rendered");
+  container.innerHTML = "";
+  const lines = String(markdown || "").replaceAll("\r\n", "\n").split("\n");
+  const htmlParts = [];
+  let inCode = false;
+  let inList = false;
+
+  const closeList = () => {
+    if (inList) {
+      htmlParts.push("</ul>");
+      inList = false;
+    }
+  };
+
+  for (const rawLine of lines) {
+    if (rawLine.trim().startsWith("```")) {
+      closeList();
+      if (!inCode) {
+        inCode = true;
+        htmlParts.push("<pre><code>");
+      } else {
+        inCode = false;
+        htmlParts.push("</code></pre>");
+      }
+      continue;
+    }
+    if (inCode) {
+      htmlParts.push(`${escapeHtmlSafe(rawLine)}\n`);
+      continue;
+    }
+
+    const trimmed = rawLine.trim();
+    if (!trimmed) {
+      closeList();
+      continue;
+    }
+
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.*)$/);
+    if (hMatch) {
+      closeList();
+      const lvl = hMatch[1].length;
+      htmlParts.push(`<h${lvl}>${formatInlineMarkdown(escapeHtmlSafe(hMatch[2]), sessionId)}</h${lvl}>`);
+      continue;
+    }
+
+    const liMatch = trimmed.match(/^[-*]\s+(.*)$/);
+    if (liMatch) {
+      if (!inList) {
+        inList = true;
+        htmlParts.push("<ul>");
+      }
+      htmlParts.push(`<li>${formatInlineMarkdown(escapeHtmlSafe(liMatch[1]), sessionId)}</li>`);
+      continue;
+    }
+
+    closeList();
+    htmlParts.push(`<p>${formatInlineMarkdown(escapeHtmlSafe(trimmed), sessionId)}</p>`);
+  }
+  closeList();
+  if (inCode) htmlParts.push("</code></pre>");
+  container.innerHTML = htmlParts.join("");
+
+  container.querySelectorAll(".notes-inline-img").forEach((imgEl) => {
+    imgEl.addEventListener("click", () => {
+      $("lightbox-img").src = imgEl.src;
+      $("lightbox-caption").textContent = imgEl.dataset.caption || imgEl.dataset.fname || "Visual Cue";
+      $("frame-lightbox").hidden = false;
+    });
+  });
+}
+
+function displayNoteResult(note) {
+  state.llm.currentNote = note;
+  const imgs = (note.referenced_frames || []).length;
+  $("notes-meta-label").textContent = `${note.preset} · ${note.chunk_count} chunk(s) · ${imgs} image(s) linked`;
+  $("export-notes-btn").textContent = imgs > 0 ? "Export (.zip + images)" : "Export (.md)";
+  renderNotesMarkdown(note.markdown || "", note.session_id);
+  $("notes-result-box").hidden = false;
+}
+
+async function startNotesGeneration() {
+  const sid = activeNotesTargetSessionId();
+  if (!sid) {
+    showToast("Record or select a session first.", true);
+    return;
+  }
+  const payload = {
+    preset: $("note-preset-select").value,
+    custom_instruction: $("note-custom-instruction").value.trim(),
+    include_visuals: $("note-include-visuals").checked,
+    embed_images: $("note-include-visuals").checked && $("note-embed-images").checked,
+    consolidate: $("note-consolidate").checked,
+    reasoning_effort: $("note-reasoning-effort").value,
+    cooldown_sec: parseFloat($("note-cooldown-sec").value || "0"),
+  };
+  $("generate-notes-btn").disabled = true;
+  $("cancel-notes-btn").hidden = false;
+  $("notes-progress-box").hidden = false;
+  $("notes-status-text").textContent = "Starting notes job...";
+  $("notes-progress-pct").textContent = "0%";
+  $("notes-progress-fill").style.width = "0%";
+
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not start notes job");
+    pollNotesJob(data.job_id, sid);
+  } catch (err) {
+    $("generate-notes-btn").disabled = false;
+    $("cancel-notes-btn").hidden = true;
+    showToast(err.message, true);
+  }
+}
+
+function pollNotesJob(llmJobId, sessionId) {
+  if (state.llm.notesPollTimer) clearInterval(state.llm.notesPollTimer);
+  state.llm.activeNotesJobId = llmJobId;
+
+  const check = async () => {
+    try {
+      const res = await fetch(`/api/llm/jobs/${encodeURIComponent(llmJobId)}`);
+      if (!res.ok) return;
+      const job = await res.json();
+      const pct = Math.round((job.progress || 0) * 100);
+      $("notes-status-text").textContent = job.message || job.status;
+      $("notes-progress-pct").textContent = `${pct}%`;
+      $("notes-progress-fill").style.width = `${pct}%`;
+
+      if (job.status === "done") {
+        clearInterval(state.llm.notesPollTimer);
+        state.llm.notesPollTimer = null;
+        state.llm.activeNotesJobId = null;
+        $("generate-notes-btn").disabled = false;
+        $("cancel-notes-btn").hidden = true;
+        await refreshSessionNotes(sessionId);
+        if (job.result) displayNoteResult(job.result);
+        refreshStatus();
+        showToast("Notes generated!");
+      } else if (job.status === "cancelled" || job.status === "error") {
+        clearInterval(state.llm.notesPollTimer);
+        state.llm.notesPollTimer = null;
+        state.llm.activeNotesJobId = null;
+        $("generate-notes-btn").disabled = false;
+        $("cancel-notes-btn").hidden = true;
+        showToast(job.error || job.message || "Notes stopped", job.status === "error");
+      }
+    } catch {
+      // Retry next tick
+    }
+  };
+  check();
+  state.llm.notesPollTimer = setInterval(check, 800);
+}
+
+async function cancelNotesGeneration() {
+  if (!state.llm.activeNotesJobId) return;
+  await fetch(`/api/llm/jobs/${encodeURIComponent(state.llm.activeNotesJobId)}/cancel`, {
+    method: "POST",
+  });
+}
+
+async function refreshSrtTranslations(jobId) {
+  const sel = $("saved-translations-select");
+  sel.innerHTML = '<option value="">Saved translations...</option>';
+  state.llm.savedTranslations = [];
+  if (!jobId) {
+    $("srt-translated-box").hidden = true;
+    state.llm.currentTranslation = null;
+    return;
+  }
+  try {
+    const res = await fetch(`/api/srt/jobs/${encodeURIComponent(jobId)}/translations`);
+    if (!res.ok) return;
+    const data = await res.json();
+    const items = data.translations || [];
+    state.llm.savedTranslations = items;
+    for (const tr of items) {
+      const opt = document.createElement("option");
+      opt.value = tr.trans_id;
+      opt.textContent = `${tr.target_language} (${tr.created_at})`;
+      sel.appendChild(opt);
+    }
+    if (items.length > 0) {
+      sel.value = items[0].trans_id;
+      displayTranslationResult(items[0]);
+    } else {
+      $("srt-translated-box").hidden = true;
+      state.llm.currentTranslation = null;
+    }
+  } catch {
+    // Ignore saved translations load error
+  }
+}
+
+function displayTranslationResult(tr) {
+  state.llm.currentTranslation = tr;
+  $("srt-translated-meta").textContent = `${tr.target_language} · ${tr.cue_count} cues · ${tr.used_frame_count || 0} frame(s)${tr.fallback_cues ? ` · ${tr.fallback_cues} fallback` : ""}`;
+  $("srt-translated-text").value = tr.srt_text || "";
+  $("srt-translated-box").hidden = false;
+}
+
+async function startSrtTranslation() {
+  const jobId = state.srt.activeJobId;
+  if (!jobId) {
+    showToast("Generate or select a completed SRT job first.", true);
+    return;
+  }
+  const targetLang = $("srt-target-lang").value.trim();
+  if (!targetLang) {
+    showToast("Enter a target language (e.g. Spanish, Hindi).", true);
+    return;
+  }
+  const payload = {
+    target_language: targetLang,
+    include_visuals: $("srt-translate-visuals").checked,
+    bilingual: $("srt-translate-bilingual").checked,
+    glossary: $("srt-glossary").value.trim(),
+    reasoning_effort: $("srt-translate-reasoning").value,
+    cooldown_sec: parseFloat($("srt-translate-cooldown-sec").value || "0"),
+  };
+  $("start-translate-srt-btn").disabled = true;
+  $("cancel-translate-srt-btn").hidden = false;
+  $("translate-progress-box").hidden = false;
+  $("translate-status-text").textContent = "Starting SRT translation...";
+  $("translate-progress-pct").textContent = "0%";
+  $("translate-progress-fill").style.width = "0%";
+
+  try {
+    const res = await fetch(`/api/srt/jobs/${encodeURIComponent(jobId)}/translate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not start SRT translation");
+    pollTranslateJob(data.job_id, jobId);
+  } catch (err) {
+    $("start-translate-srt-btn").disabled = false;
+    $("cancel-translate-srt-btn").hidden = true;
+    showToast(err.message, true);
+  }
+}
+
+function pollTranslateJob(llmJobId, srtJobId) {
+  if (state.llm.translatePollTimer) clearInterval(state.llm.translatePollTimer);
+  state.llm.activeTranslateJobId = llmJobId;
+
+  const check = async () => {
+    try {
+      const res = await fetch(`/api/llm/jobs/${encodeURIComponent(llmJobId)}`);
+      if (!res.ok) return;
+      const job = await res.json();
+      const pct = Math.round((job.progress || 0) * 100);
+      $("translate-status-text").textContent = job.message || job.status;
+      $("translate-progress-pct").textContent = `${pct}%`;
+      $("translate-progress-fill").style.width = `${pct}%`;
+
+      if (job.status === "done") {
+        clearInterval(state.llm.translatePollTimer);
+        state.llm.translatePollTimer = null;
+        state.llm.activeTranslateJobId = null;
+        $("start-translate-srt-btn").disabled = false;
+        $("cancel-translate-srt-btn").hidden = true;
+        // Refresh frames in case lazy extraction ran before translation
+        const jres = await fetch(`/api/srt/jobs/${encodeURIComponent(srtJobId)}`);
+        if (jres.ok) {
+          await applyLoadedSrtJob(await jres.json());
+        }
+        if (job.result) displayTranslationResult(job.result);
+        refreshStatus();
+        showToast("SRT translation complete!");
+      } else if (job.status === "cancelled" || job.status === "error") {
+        clearInterval(state.llm.translatePollTimer);
+        state.llm.translatePollTimer = null;
+        state.llm.activeTranslateJobId = null;
+        $("start-translate-srt-btn").disabled = false;
+        $("cancel-translate-srt-btn").hidden = true;
+        showToast(job.error || job.message || "Translation stopped", job.status === "error");
+      }
+    } catch {
+      // Retry next tick
+    }
+  };
+  check();
+  state.llm.translatePollTimer = setInterval(check, 800);
+}
+
+async function cancelSrtTranslation() {
+  if (!state.llm.activeTranslateJobId) return;
+  await fetch(`/api/llm/jobs/${encodeURIComponent(state.llm.activeTranslateJobId)}/cancel`, {
+    method: "POST",
+  });
 }
 
 /* --- Events --- */
@@ -1527,6 +1986,78 @@ function bindEvents() {
   $("download-srt-btn").addEventListener("click", () => {
     if (state.srt.activeJobId) {
       window.location.href = `/api/srt/jobs/${encodeURIComponent(state.srt.activeJobId)}/download`;
+    }
+  });
+
+  // Phase 2 Notes & Summary events
+  $("toggle-notes-panel-btn").addEventListener("click", async () => {
+    const panel = $("notes-panel");
+    panel.hidden = !panel.hidden;
+    if (!panel.hidden) {
+      await checkLlmStatus({ silent: true });
+      const sid = activeNotesTargetSessionId();
+      if (sid) await refreshSessionNotes(sid);
+    }
+  });
+  $("close-notes-panel-btn").addEventListener("click", () => {
+    $("notes-panel").hidden = true;
+  });
+  $("check-llm-btn").addEventListener("click", () => checkLlmStatus({ silent: false }));
+  $("note-include-visuals").addEventListener("change", () => {
+    const enabled = $("note-include-visuals").checked;
+    $("note-embed-images").disabled = !enabled;
+    if (!enabled) $("note-embed-images").checked = false;
+  });
+  $("generate-notes-btn").addEventListener("click", startNotesGeneration);
+  $("cancel-notes-btn").addEventListener("click", cancelNotesGeneration);
+  $("saved-notes-select").addEventListener("change", () => {
+    const id = $("saved-notes-select").value;
+    const found = (state.llm.savedNotes || []).find((n) => n.note_id === id);
+    if (found) displayNoteResult(found);
+  });
+  $("copy-notes-btn").addEventListener("click", () => {
+    if (state.llm.currentNote?.markdown) {
+      copyStringToClipboard(state.llm.currentNote.markdown, "Markdown notes copied");
+    }
+  });
+  $("export-notes-btn").addEventListener("click", () => {
+    const note = state.llm.currentNote;
+    if (!note) return;
+    window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export`;
+  });
+
+  // Phase 2 SRT Translation events
+  $("srt-job-select").addEventListener("change", async () => {
+    const jobId = $("srt-job-select").value;
+    if (!jobId) return;
+    const res = await fetch(`/api/srt/jobs/${encodeURIComponent(jobId)}`);
+    if (res.ok) {
+      const job = await res.json();
+      state.srt.activeJobId = job.job_id;
+      await applyLoadedSrtJob(job);
+    }
+  });
+  $("toggle-srt-translate-btn").addEventListener("click", () => {
+    const panel = $("srt-translate-panel");
+    panel.hidden = !panel.hidden;
+  });
+  $("close-srt-translate-btn").addEventListener("click", () => {
+    $("srt-translate-panel").hidden = true;
+  });
+  $("start-translate-srt-btn").addEventListener("click", startSrtTranslation);
+  $("cancel-translate-srt-btn").addEventListener("click", cancelSrtTranslation);
+  $("saved-translations-select").addEventListener("change", () => {
+    const tid = $("saved-translations-select").value;
+    const found = (state.llm.savedTranslations || []).find((t) => t.trans_id === tid);
+    if (found) displayTranslationResult(found);
+  });
+  $("copy-translated-srt-btn").addEventListener("click", () => {
+    copyStringToClipboard($("srt-translated-text").value, "Translated SRT copied");
+  });
+  $("download-translated-srt-btn").addEventListener("click", () => {
+    const tr = state.llm.currentTranslation;
+    if (tr) {
+      window.location.href = `/api/srt/jobs/${encodeURIComponent(tr.job_id)}/translations/${encodeURIComponent(tr.trans_id)}/download`;
     }
   });
 

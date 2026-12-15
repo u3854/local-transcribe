@@ -114,7 +114,7 @@ class Settings:
     visual_max_width: int = 1280
     visual_jpeg_quality: int = 82
     visual_max_frames_per_session: int = 300
-    srt_extract_frames_default: bool = True
+    srt_extract_frames_default: bool = False
     video_scene_threshold: float = 0.18
     video_fallback_interval_sec: float = 20.0
 
@@ -124,6 +124,29 @@ class Settings:
     max_upload_mb: int = 2048
     ffmpeg_bin: str = "ffmpeg"
     ffprobe_bin: str = "ffprobe"
+
+    # Phase 2 LLM Pipeline (OpenAI-compatible / llama-server)
+    llm_base_url: str = "http://127.0.0.1:8080/v1"
+    llm_api_key: str = ""
+    llm_model: str = "local-model"
+    llm_vision_base_url: str = ""
+    llm_vision_model: str = ""
+    llm_timeout_sec: float = 180.0
+    llm_context_tokens: int = 16384
+    llm_reserved_output_tokens: int = 2048
+    llm_temperature: float = 0.15
+    llm_notes_reasoning_effort: str = "none"
+    llm_translate_reasoning_effort: str = "none"
+    llm_disable_thinking: bool = True
+    llm_enable_vision: bool = True
+    llm_tokens_per_image: int = 900
+    llm_max_images_per_chunk: int = 5
+    llm_image_max_width: int = 1024
+    llm_srt_batch_size: int = 10
+    llm_srt_frames_per_batch: int = 2
+    llm_cooldown_every_n_batches: int = 3
+    llm_cooldown_sec: float = 60.0
+    llm_auto_unload_whisper: bool = True
 
     @property
     def sessions_dir(self) -> Path:
@@ -161,6 +184,7 @@ class Settings:
         """Return safe runtime configuration consumed by the Web UI."""
         return {
             "model_id": self.model_id,
+            "language": self.language or "",
             "sample_rate": self.sample_rate,
             "max_concurrent_live_sessions": self.max_concurrent_live_sessions,
             "vad": {
@@ -184,6 +208,20 @@ class Settings:
                 "srt_extract_frames_default": self.srt_extract_frames_default,
             },
             "max_upload_mb": self.max_upload_mb,
+            "llm": {
+                "base_url": self.llm_base_url,
+                "model": self.llm_model,
+                "context_tokens": self.llm_context_tokens,
+                "reserved_output_tokens": self.llm_reserved_output_tokens,
+                "enable_vision": self.llm_enable_vision,
+                "notes_reasoning_effort": self.llm_notes_reasoning_effort,
+                "translate_reasoning_effort": self.llm_translate_reasoning_effort,
+                "srt_batch_size": self.llm_srt_batch_size,
+                "srt_frames_per_batch": self.llm_srt_frames_per_batch,
+                "cooldown_every_n_batches": self.llm_cooldown_every_n_batches,
+                "cooldown_sec": self.llm_cooldown_sec,
+                "auto_unload_whisper": self.llm_auto_unload_whisper,
+            },
         }
 
 
@@ -266,7 +304,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
             env_map, "LOCAL_TRANSCRIBE_VISUAL_MAX_FRAMES", 300
         ),
         srt_extract_frames_default=_env_bool(
-            env_map, "LOCAL_TRANSCRIBE_SRT_EXTRACT_FRAMES_DEFAULT", True
+            env_map, "LOCAL_TRANSCRIBE_SRT_EXTRACT_FRAMES_DEFAULT", False
         ),
         video_scene_threshold=_env_float(
             env_map, "LOCAL_TRANSCRIBE_VIDEO_SCENE_THRESHOLD", 0.18
@@ -279,6 +317,57 @@ def load_settings(project_root: Path | None = None) -> Settings:
         max_upload_mb=_env_int(env_map, "LOCAL_TRANSCRIBE_MAX_UPLOAD_MB", 2048),
         ffmpeg_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFPROBE_BIN", "ffprobe"),
+        llm_base_url=_env_str(
+            env_map, "LOCAL_TRANSCRIBE_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+        ).rstrip("/"),
+        llm_api_key=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_API_KEY", ""),
+        llm_model=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_MODEL", "local-model"),
+        llm_vision_base_url=_env_str(
+            env_map, "LOCAL_TRANSCRIBE_LLM_VISION_BASE_URL", ""
+        ).rstrip("/"),
+        llm_vision_model=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_VISION_MODEL", ""),
+        llm_timeout_sec=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TIMEOUT_SEC", 180.0),
+        llm_context_tokens=max(
+            2048, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_CONTEXT_TOKENS", 16384)
+        ),
+        llm_reserved_output_tokens=max(
+            256, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_RESERVED_OUTPUT_TOKENS", 2048)
+        ),
+        llm_temperature=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TEMPERATURE", 0.15),
+        llm_notes_reasoning_effort=_env_str(
+            env_map, "LOCAL_TRANSCRIBE_LLM_NOTES_REASONING_EFFORT", "none"
+        ).lower(),
+        llm_translate_reasoning_effort=_env_str(
+            env_map, "LOCAL_TRANSCRIBE_LLM_TRANSLATE_REASONING_EFFORT", "none"
+        ).lower(),
+        llm_disable_thinking=_env_bool(
+            env_map, "LOCAL_TRANSCRIBE_LLM_DISABLE_THINKING", True
+        ),
+        llm_enable_vision=_env_bool(env_map, "LOCAL_TRANSCRIBE_LLM_ENABLE_VISION", True),
+        llm_tokens_per_image=max(
+            128, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_TOKENS_PER_IMAGE", 900)
+        ),
+        llm_max_images_per_chunk=max(
+            0, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_MAX_IMAGES_PER_CHUNK", 5)
+        ),
+        llm_image_max_width=max(
+            320, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_IMAGE_MAX_WIDTH", 1024)
+        ),
+        llm_srt_batch_size=max(
+            1, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_SRT_BATCH_SIZE", 10)
+        ),
+        llm_srt_frames_per_batch=max(
+            0, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_SRT_FRAMES_PER_BATCH", 2)
+        ),
+        llm_cooldown_every_n_batches=max(
+            0, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_COOLDOWN_EVERY_N", 3)
+        ),
+        llm_cooldown_sec=max(
+            0.0, _env_float(env_map, "LOCAL_TRANSCRIBE_LLM_COOLDOWN_SEC", 60.0)
+        ),
+        llm_auto_unload_whisper=_env_bool(
+            env_map, "LOCAL_TRANSCRIBE_LLM_AUTO_UNLOAD_WHISPER", True
+        ),
     )
     settings.ensure_cache_dirs()
     return settings
