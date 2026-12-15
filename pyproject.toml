@@ -1,0 +1,31 @@
+[project]
+name = "local-transcribe"
+version = "0.1.0"
+description = "Lightweight local live audio transcriber and video-to-SRT server powered by MLX Whisper"
+readme = "README.md"
+authors = [
+    { name = "SahaUshnak", email = "ushnaks@cogneus.ai" }
+]
+requires-python = ">=3.13"
+dependencies = [
+    "mlx-audio[stt]>=0.6.9",
+    "sounddevice>=0.5.6",
+    "numpy>=2.0.0",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "python-multipart>=0.0.12",
+    "python-dotenv>=1.0.1",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[project.scripts]
+local-transcribe = "local_transcribe.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.12.22,<0.13.0"]
+build-backend = "uv_build"

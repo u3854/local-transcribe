@@ -1,0 +1,262 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>local-transcribe</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div class="brand">local-transcribe</div>
+        <span id="host-badge" class="pill pill-muted">connecting...</span>
+      </div>
+
+      <div class="status-group">
+        <div id="active-capture-pill" class="capture-pill capture-idle">
+          <span class="dot"></span>
+          <span id="active-capture-label">IDLE — NO ACTIVE CAPTURE</span>
+        </div>
+        <div id="model-pill" class="pill pill-muted">
+          <span id="model-status-text">Model: standby</span>
+          <button id="unload-model-btn" class="link-btn" title="Free MLX unified memory" hidden>Unload</button>
+        </div>
+        <button id="cache-btn" class="pill pill-btn" title="Manage local ./.cache storage">
+          Cache: <span id="cache-size-label">--</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Cache Manager Drawer -->
+    <section id="cache-panel" class="card cache-panel" hidden>
+      <div class="panel-header">
+        <div>
+          <h3>Local Cache Manager</h3>
+          <p id="cache-dir-path" class="muted small"></p>
+        </div>
+        <button id="close-cache-btn" class="btn btn-ghost btn-sm">Close</button>
+      </div>
+      <div id="cache-buckets" class="cache-grid"></div>
+      <div class="cache-actions">
+        <button class="btn btn-secondary btn-sm" data-clear-scope="uploads_and_jobs">Clear Uploads &amp; SRT Jobs</button>
+        <button class="btn btn-secondary btn-sm" data-clear-scope="sessions">Clear Past Sessions</button>
+        <button class="btn btn-danger btn-sm" data-clear-scope="all">Clear All Non-Active Cache</button>
+      </div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <nav class="tabs">
+      <button class="tab active" data-tab="live">Live Transcribe</button>
+      <button class="tab" data-tab="srt">Video → SRT</button>
+    </nav>
+
+    <!-- TAB 1: LIVE TRANSCRIBE -->
+    <main id="tab-live" class="tab-panel active">
+      <div class="live-grid">
+        <!-- Left Controls Column -->
+        <aside class="card controls-card">
+          <div class="section">
+            <label class="section-label">1. Where should audio be captured?</label>
+            <div class="mode-cards">
+              <label class="mode-card" id="mode-card-client">
+                <input type="radio" name="capture-mode" value="client" checked />
+                <div class="mode-card-body">
+                  <div class="mode-title">This Browser <span class="tag tag-client">CLIENT</span></div>
+                  <div class="mode-desc">Captures mic/tab audio on <strong>this device</strong> and streams to the Mac server.</div>
+                </div>
+              </label>
+              <label class="mode-card" id="mode-card-server">
+                <input type="radio" name="capture-mode" value="server" />
+                <div class="mode-card-body">
+                  <div class="mode-title">Server Mac <span class="tag tag-server">HOST</span></div>
+                  <div class="mode-desc">Captures audio directly on the Mac running Whisper.</div>
+                </div>
+              </label>
+            </div>
+
+            <div id="insecure-context-banner" class="alert alert-warn" hidden>
+              <strong>Browser capture blocked on plain HTTP over LAN.</strong>
+              <p>Browsers require HTTPS or <code>localhost</code> for mic/screen capture. Use an SSH tunnel (<code>ssh -L 8765:127.0.0.1:8765 &lt;user&gt;@&lt;mac&gt;</code>) or restart the server with <code>--https</code>, or switch to <strong>Server Mac</strong> mode.</p>
+            </div>
+          </div>
+
+          <div class="section">
+            <label class="section-label">2. Audio Source</label>
+            <div class="segmented" id="source-group">
+              <label class="seg-opt"><input type="radio" name="audio-source" value="mic" checked /><span>Mic</span></label>
+              <label class="seg-opt"><input type="radio" name="audio-source" value="system" /><span>System Audio</span></label>
+              <label class="seg-opt"><input type="radio" name="audio-source" value="both" /><span>Mic + System (Mixed)</span></label>
+            </div>
+
+            <div id="client-source-hint" class="hint-box">
+              For System Audio in Windows Chrome/Edge, pick <strong>Entire Screen</strong> and check <strong>"Also share system audio"</strong>.
+            </div>
+
+            <div id="server-device-box" class="field" hidden>
+              <label for="server-device-select">Mac Microphone Device</label>
+              <div class="row-gap">
+                <select id="server-device-select"></select>
+                <button id="refresh-devices-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+              <p id="sck-status-note" class="muted small"></p>
+            </div>
+          </div>
+
+          <div class="section">
+            <label class="section-label">3. Session Controls</label>
+            <div class="transport-row">
+              <button id="start-stop-btn" class="btn btn-primary btn-lg" type="button">
+                <span id="start-stop-label">Start</span>
+                <kbd id="kbd-start-stop" class="kbd"></kbd>
+              </button>
+              <button id="pause-resume-btn" class="btn btn-secondary btn-lg" type="button" disabled>
+                <span id="pause-resume-label">Pause</span>
+                <kbd id="kbd-pause-resume" class="kbd"></kbd>
+              </button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="row-between">
+              <label class="section-label">4. Live Level &amp; VAD Tuning</label>
+              <span id="speech-indicator" class="speech-badge">Silent</span>
+            </div>
+
+            <div class="meter-wrap">
+              <div id="meter-bar" class="meter-bar"></div>
+              <div id="meter-threshold-marker" class="meter-marker"></div>
+            </div>
+
+            <div class="sliders">
+              <div class="slider-row">
+                <div class="row-between">
+                  <label for="vad-threshold">Energy Threshold</label>
+                  <span id="val-threshold" class="mono">0.015</span>
+                </div>
+                <input id="vad-threshold" type="range" min="0.002" max="0.08" step="0.001" value="0.015" />
+              </div>
+
+              <div class="slider-row">
+                <div class="row-between">
+                  <label for="vad-silence">Silence Gap (split)</label>
+                  <span id="val-silence" class="mono">1.0s</span>
+                </div>
+                <input id="vad-silence" type="range" min="0.3" max="3.0" step="0.1" value="1.0" />
+              </div>
+
+              <div class="slider-row">
+                <div class="row-between">
+                  <label for="vad-min-speech">Min Speech Duration</label>
+                  <span id="val-min-speech" class="mono">0.35s</span>
+                </div>
+                <input id="vad-min-speech" type="range" min="0.15" max="1.5" step="0.05" value="0.35" />
+              </div>
+
+              <div class="slider-row">
+                <div class="row-between">
+                  <label for="vad-max-chunk">Max Continuous Chunk</label>
+                  <span id="val-max-chunk" class="mono">25s</span>
+                </div>
+                <input id="vad-max-chunk" type="range" min="10" max="30" step="1" value="25" />
+              </div>
+            </div>
+          </div>
+        </aside>
+
+        <!-- Right Transcript Column -->
+        <section class="card transcript-card">
+          <div class="transcript-toolbar">
+            <div class="toolbar-left">
+              <label class="checkbox-label">
+                <input id="include-timestamps" type="checkbox" />
+                <span>Include timestamps</span>
+              </label>
+              <select id="session-select" title="Load a cached session">
+                <option value="__live__">Current Live Session</option>
+              </select>
+            </div>
+
+            <div class="toolbar-right">
+              <button id="copy-btn" class="btn btn-secondary btn-sm" type="button">
+                Copy <kbd id="kbd-copy" class="kbd"></kbd>
+              </button>
+              <button id="clear-btn" class="btn btn-ghost btn-sm" type="button">
+                Clear <kbd id="kbd-clear" class="kbd"></kbd>
+              </button>
+              <div class="export-group">
+                <button class="btn btn-ghost btn-sm export-btn" data-fmt="txt" type="button">.txt</button>
+                <button class="btn btn-ghost btn-sm export-btn" data-fmt="md" type="button">.md</button>
+                <button class="btn btn-ghost btn-sm export-btn" data-fmt="srt" type="button">.srt</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="transcript-empty" class="empty-state">
+            <p>Press <strong>Start</strong> to begin live transcription.</p>
+            <p class="muted small">All segments are automatically timestamped and saved in <code>./.cache/sessions/</code>.</p>
+          </div>
+          <div id="transcript-list" class="transcript-list" aria-live="polite"></div>
+        </section>
+      </div>
+    </main>
+
+    <!-- TAB 2: VIDEO -> SRT -->
+    <main id="tab-srt" class="tab-panel">
+      <div class="srt-grid">
+        <section class="card srt-input-card">
+          <h3>Generate Subtitles (.srt) from Video or Audio</h3>
+          <p class="muted small">Upload a video from this browser or specify a file already on the Mac server. Uploads &amp; extracted audio are stored in <code>./.cache/</code>.</p>
+
+          <div class="section">
+            <label class="section-label">Option A: Upload from Browser</label>
+            <label id="drop-zone" class="drop-zone">
+              <input id="srt-file-input" type="file" accept="video/*,audio/*" hidden />
+              <span id="drop-zone-label">Drop video/audio file here or click to browse</span>
+            </label>
+            <button id="upload-srt-btn" class="btn btn-primary" type="button" disabled>Upload &amp; Generate SRT</button>
+          </div>
+
+          <div class="divider"><span>OR</span></div>
+
+          <div class="section">
+            <label class="section-label" for="local-media-path">Option B: Server-Local File Path (avoids Wi-Fi upload)</label>
+            <div class="row-gap">
+              <input id="local-media-path" type="text" placeholder="/Users/.../recording.mp4" />
+              <button id="local-srt-btn" class="btn btn-secondary" type="button">Generate SRT</button>
+            </div>
+          </div>
+
+          <div id="srt-progress-box" class="progress-box" hidden>
+            <div class="row-between">
+              <span id="srt-status-text">Queued...</span>
+              <span id="srt-progress-pct" class="mono">0%</span>
+            </div>
+            <div class="progress-track">
+              <div id="srt-progress-fill" class="progress-fill"></div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card srt-output-card">
+          <div class="transcript-toolbar">
+            <div class="toolbar-left">
+              <strong>SRT Output Preview</strong>
+              <span id="srt-filename-badge" class="muted small"></span>
+            </div>
+            <div class="toolbar-right">
+              <button id="copy-srt-btn" class="btn btn-secondary btn-sm" type="button" disabled>Copy SRT</button>
+              <button id="download-srt-btn" class="btn btn-primary btn-sm" type="button" disabled>Download .srt</button>
+            </div>
+          </div>
+          <textarea id="srt-output-text" class="srt-textarea" readonly placeholder="Generated .srt subtitles will appear here..."></textarea>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div id="toast-container" class="toast-container"></div>
+  <script src="/static/app.js"></script>
+</body>
+</html>
