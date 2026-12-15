@@ -83,6 +83,7 @@ class Settings:
     host: str = "127.0.0.1"
     port: int = 8765
     https: bool = False
+    max_concurrent_live_sessions: int = 2
 
     # Storage & Model
     cache_dir: Path = Path("./.cache")
@@ -161,6 +162,7 @@ class Settings:
         return {
             "model_id": self.model_id,
             "sample_rate": self.sample_rate,
+            "max_concurrent_live_sessions": self.max_concurrent_live_sessions,
             "vad": {
                 "energy_threshold": self.energy_threshold,
                 "silence_gap_sec": self.silence_gap_sec,
@@ -224,6 +226,9 @@ def load_settings(project_root: Path | None = None) -> Settings:
         host=_env_str(env_map, "LOCAL_TRANSCRIBE_HOST", "127.0.0.1"),
         port=_env_int(env_map, "LOCAL_TRANSCRIBE_PORT", 8765),
         https=_env_bool(env_map, "LOCAL_TRANSCRIBE_HTTPS", False),
+        max_concurrent_live_sessions=max(
+            1, _env_int(env_map, "LOCAL_TRANSCRIBE_MAX_LIVE_SESSIONS", 2)
+        ),
         cache_dir=cache_path,
         hf_home=hf_home,
         model_id=_env_str(env_map, "LOCAL_TRANSCRIBE_MODEL", "mlx-community/whisper-small-mlx"),

@@ -67,8 +67,368 @@ class VisualTarget(BaseModel):
     label: str = "Primary Display"
 
 
+class LiveSession:
+    """State and background threads for a single live transcription session."""
+
+    def __init__(
+        self,
+        coordinator: LiveCoordinator,
+        *,
+        settings: Settings,
+        cache: CacheManager,
+        engine: WhisperEngine,
+        session_meta: dict[str, Any],
+        mode: Literal["client", "server"],
+        source: Literal["mic", "system", "both"],
+        client_label: str,
+        owner_ws: WebSocket | None,
+        chunker: SilenceChunker,
+        visual_recording: bool,
+        visual_mode: Literal["change", "interval"],
+        visual_target: dict[str, Any],
+    ) -> None:
+        self.coordinator = coordinator
+        self.settings = settings
+        self.cache = cache
+        self.engine = engine
+
+        self.meta = session_meta
+        self.session_id: str = session_meta["session_id"]
+        self.capture_mode = mode
+        self.source_type = source
+        self.client_label = client_label
+        self.owner_ws = owner_ws
+
+        self._lock = threading.Lock()
+        self.state: Literal["idle", "recording", "paused"] = "recording"
+        self.chunker = chunker
+        self.segment_index = 0
+
+        self.server_capture: ServerAudioCapture | None = None
+        self.chunk_queue: queue.Queue[AudioChunk | None] = queue.Queue()
+        self.worker_thread: threading.Thread | None = None
+        self.meter_stop = threading.Event()
+        self.meter_thread: threading.Thread | None = None
+
+        self.visual_recording = visual_recording
+        self.visual_mode = visual_mode
+        self.visual_target = visual_target
+        self.visual_index = 0
+        self.last_saved_sig: FrameSignature | None = None
+        self.last_saved_monotonic = 0.0
+        self.started_monotonic = time.monotonic()
+        self.paused_started_monotonic = 0.0
+        self.paused_total_sec = 0.0
+        self.visual_stop = threading.Event()
+        self.visual_thread: threading.Thread | None = None
+        self.visual_grab_lock = threading.Lock()
+
+    def status_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "state": self.state,
+                "capture_mode": self.capture_mode,
+                "source_type": self.source_type,
+                "client_label": self.client_label,
+                "session": self.meta,
+                "vad": {
+                    "energy_threshold": self.chunker.energy_threshold,
+                    "silence_gap_sec": self.chunker.silence_gap_sec,
+                    "min_speech_sec": self.chunker.min_speech_sec,
+                    "max_chunk_sec": self.chunker.max_chunk_sec,
+                },
+                "visual": {
+                    "recording": self.visual_recording,
+                    "mode": self.visual_mode,
+                    "target": dict(self.visual_target),
+                    "frame_count": self.visual_index,
+                },
+            }
+
+    def summary_dict(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "session_id": self.session_id,
+                "state": self.state,
+                "capture_mode": self.capture_mode,
+                "source_type": self.source_type,
+                "client_label": self.client_label,
+                "created_at": self.meta.get("created_at"),
+                "segment_count": self.segment_index,
+                "frame_count": self.visual_index,
+                "visual_recording": self.visual_recording,
+            }
+
+    def active_elapsed_ms(self) -> int:
+        with self._lock:
+            if self.started_monotonic <= 0:
+                return 0
+            now = (
+                self.paused_started_monotonic
+                if self.state == "paused" and self.paused_started_monotonic > 0
+                else time.monotonic()
+            )
+            return max(
+                0,
+                int((now - self.started_monotonic - self.paused_total_sec) * 1000),
+            )
+
+    def start(self, *, device_id: int | None = None) -> None:
+        self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
+        self.worker_thread.start()
+
+        self.meter_stop.clear()
+        self.meter_thread = threading.Thread(target=self._meter_loop, daemon=True)
+        self.meter_thread.start()
+
+        if self.capture_mode == "server":
+            capture = ServerAudioCapture(
+                self.settings,
+                source=self.source_type,
+                device_id=device_id,
+                on_samples=self.ingest_float32,
+                on_error=self._on_capture_error,
+            )
+            try:
+                capture.start()
+            except Exception:
+                self._abort_startup()
+                raise
+            self.server_capture = capture
+
+        if self.capture_mode == "server" and self.visual_recording:
+            self.ensure_visual_thread()
+
+    def _abort_startup(self) -> None:
+        self.meter_stop.set()
+        self.visual_stop.set()
+        self.chunk_queue.put(None)
+        if self.worker_thread is not None:
+            self.worker_thread.join(timeout=1.0)
+        if self.meter_thread is not None:
+            self.meter_thread.join(timeout=1.0)
+        with self._lock:
+            self.state = "idle"
+
+    def pause(self) -> None:
+        with self._lock:
+            if self.state != "recording":
+                return
+            self.state = "paused"
+            self.paused_started_monotonic = time.monotonic()
+            flushed = self.chunker.set_paused(True)
+            for chunk in flushed:
+                self.chunk_queue.put(chunk)
+
+    def resume(self) -> None:
+        with self._lock:
+            if self.state != "paused":
+                return
+            if self.paused_started_monotonic > 0:
+                self.paused_total_sec += max(0.0, time.monotonic() - self.paused_started_monotonic)
+                self.paused_started_monotonic = 0.0
+            self.state = "recording"
+            self.chunker.set_paused(False)
+
+    def stop(self) -> None:
+        with self._lock:
+            if self.state == "idle":
+                return
+            capture = self.server_capture
+            self.server_capture = None
+            worker = self.worker_thread
+            meter = self.meter_thread
+            visual = self.visual_thread
+            self.meter_stop.set()
+            self.visual_stop.set()
+
+        if capture is not None:
+            capture.stop()
+        if visual is not None:
+            visual.join(timeout=3.0)
+
+        with self._lock:
+            flushed = self.chunker.flush()
+            for chunk in flushed:
+                self.chunk_queue.put(chunk)
+            self.chunk_queue.put(None)
+
+        if worker is not None:
+            worker.join(timeout=20.0)
+        if meter is not None:
+            meter.join(timeout=1.0)
+
+        with self._lock:
+            self.state = "idle"
+            self.worker_thread = None
+            self.meter_thread = None
+            self.visual_thread = None
+            self.visual_recording = False
+
+    def update_vad(self, vad_config: dict[str, Any]) -> None:
+        with self._lock:
+            self.chunker.update_params(
+                energy_threshold=vad_config.get("energy_threshold"),
+                silence_gap_sec=vad_config.get("silence_gap_sec"),
+                min_speech_sec=vad_config.get("min_speech_sec"),
+                max_chunk_sec=vad_config.get("max_chunk_sec"),
+            )
+
+    def update_visual(self, visual_config: dict[str, Any]) -> tuple[bool, bool]:
+        should_start = False
+        should_stop = False
+        with self._lock:
+            if "mode" in visual_config and visual_config["mode"] in ("change", "interval"):
+                self.visual_mode = visual_config["mode"]
+            if isinstance(visual_config.get("target"), dict):
+                self.visual_target = LiveCoordinator._sanitize_target(visual_config["target"])
+            if "recording" in visual_config:
+                next_rec = bool(visual_config["recording"])
+                if next_rec != self.visual_recording:
+                    self.visual_recording = next_rec
+                    if self.capture_mode == "server" and self.state != "idle":
+                        should_start = next_rec
+                        should_stop = not next_rec
+        return should_start, should_stop
+
+    def ensure_visual_thread(self) -> None:
+        with self._lock:
+            if self.visual_thread is not None and self.visual_thread.is_alive():
+                return
+            self.visual_stop.clear()
+            thread = threading.Thread(target=self._visual_loop, daemon=True)
+            self.visual_thread = thread
+            thread.start()
+
+    def stop_visual_thread(self) -> None:
+        with self._lock:
+            thread = self.visual_thread
+            self.visual_stop.set()
+        if thread is not None:
+            thread.join(timeout=3.0)
+        with self._lock:
+            self.visual_thread = None
+
+    def ingest_float32(self, samples: np.ndarray) -> None:
+        with self._lock:
+            if self.state != "recording":
+                return
+            chunks = self.chunker.push_samples(samples)
+        for chunk in chunks:
+            self.chunk_queue.put(chunk)
+
+    def _on_capture_error(self, message: str) -> None:
+        self.coordinator._broadcast_session(
+            self.session_id,
+            {"type": "error", "session_id": self.session_id, "message": message},
+        )
+
+    def _visual_loop(self) -> None:
+        while not self.visual_stop.is_set():
+            with self._lock:
+                state = self.state
+                mode = self.capture_mode
+                rec = self.visual_recording
+                vmode = self.visual_mode
+                target = dict(self.visual_target)
+
+            if state == "idle" or mode != "server" or not rec:
+                break
+
+            if state == "recording":
+                try:
+                    raw_bytes, label = grab_mac_target_jpeg(
+                        self.settings,
+                        target_type=target["target_type"],
+                        target_id=int(target["target_id"]),
+                    )
+                    self.coordinator.ingest_frame_bytes(
+                        self.session_id,
+                        raw_bytes,
+                        trigger=vmode,
+                        capture_mode="server",
+                        target_label=label,
+                    )
+                except Exception as exc:
+                    self._on_capture_error(f"Visual capture error: {exc}")
+                    if "no longer visible" in str(exc).lower():
+                        with self._lock:
+                            self.visual_recording = False
+                        self.coordinator._broadcast_state()
+                        break
+
+            wait_sec = (
+                self.settings.visual_fixed_interval_sec
+                if vmode == "interval"
+                else self.settings.visual_poll_interval_sec
+            )
+            if self.visual_stop.wait(max(0.5, wait_sec)):
+                break
+
+    def _worker_loop(self) -> None:
+        while True:
+            chunk = self.chunk_queue.get()
+            if chunk is None:
+                break
+            try:
+                result = self.engine.transcribe_array(
+                    chunk.samples,
+                    return_timestamps=False,
+                    condition_on_previous_text=False,
+                )
+                text = result.text.strip()
+                if not text:
+                    continue
+
+                with self._lock:
+                    source_label = f"{self.capture_mode}:{self.source_type}"
+                    self.segment_index += 1
+                    idx = self.segment_index
+
+                seg = TranscriptSegment(
+                    index=idx,
+                    start_ms=chunk.start_ms,
+                    end_ms=chunk.end_ms,
+                    wall_time=datetime.now().strftime("%H:%M:%S"),
+                    source=source_label,
+                    text=text,
+                )
+                self.cache.append_segment(self.session_id, seg)
+
+                self.coordinator._broadcast_session(
+                    self.session_id,
+                    {
+                        "type": "segment",
+                        "session_id": self.session_id,
+                        "segment": {
+                            **seg.to_dict(),
+                            "elapsed_clock": format_ms_clock(seg.start_ms),
+                            "inference_ms": result.inference_ms,
+                        },
+                    },
+                )
+            except Exception as exc:
+                self._on_capture_error(f"Transcription error: {exc}")
+
+    def _meter_loop(self) -> None:
+        while not self.meter_stop.wait(0.08):
+            with self._lock:
+                if self.state != "recording":
+                    continue
+                meter = self.chunker.latest_meter
+            self.coordinator._broadcast_session(
+                self.session_id,
+                {
+                    "type": "meter",
+                    "session_id": self.session_id,
+                    "rms": round(meter.rms, 5),
+                    "is_speech": meter.is_speech,
+                },
+            )
+
+
 class LiveCoordinator:
-    """Coordinates one active live transcription session across WebSocket clients."""
+    """Coordinates up to `max_concurrent_live_sessions` simultaneous live sessions."""
 
     def __init__(
         self,
@@ -83,82 +443,147 @@ class LiveCoordinator:
         self._lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._clients: set[WebSocket] = set()
+        self._sessions: dict[str, LiveSession] = {}
+        self._ws_session: dict[WebSocket, str] = {}
 
-        self.state: Literal["idle", "recording", "paused"] = "idle"
-        self.capture_mode: Literal["client", "server"] | None = None
-        self.source_type: Literal["mic", "system", "both"] | None = None
-        self.client_label: str | None = None
-        self.active_session: dict[str, Any] | None = None
-        self._owner_ws: WebSocket | None = None
-        self._segment_index = 0
-
-        self._chunker = self._new_chunker()
-        self._server_capture: ServerAudioCapture | None = None
-        self._chunk_queue: queue.Queue[AudioChunk | None] | None = None
-        self._worker_thread: threading.Thread | None = None
-        self._meter_stop = threading.Event()
-        self._meter_thread: threading.Thread | None = None
-
-        # Visual cues state
-        self.visual_recording: bool = False
-        self.visual_mode: Literal["change", "interval"] = settings.visual_mode_default
-        self.visual_target: dict[str, Any] = {
+        self.default_visual_mode: Literal["change", "interval"] = settings.visual_mode_default
+        self.default_visual_target: dict[str, Any] = {
             "target_type": "display",
             "target_id": 0,
             "label": "Primary Display",
         }
-        self._visual_index: int = 0
-        self._last_saved_sig: FrameSignature | None = None
-        self._last_saved_monotonic: float = 0.0
-        self._session_started_monotonic: float = 0.0
-        self._visual_stop = threading.Event()
-        self._visual_thread: threading.Thread | None = None
-        self._visual_grab_lock = threading.Lock()
 
     def set_loop(self, loop: asyncio.AbstractEventLoop) -> None:
         self._loop = loop
 
     @property
-    def active_session_id(self) -> str | None:
-        if self.state == "idle" or not self.active_session:
-            return None
-        return self.active_session["session_id"]
+    def active_session_ids(self) -> list[str]:
+        with self._lock:
+            return list(self._sessions.keys())
 
-    def status_dict(self) -> dict[str, Any]:
+    @property
+    def active_session_id(self) -> str | None:
+        with self._lock:
+            for sid in self._sessions:
+                return sid
+            return None
+
+    @property
+    def state(self) -> Literal["idle", "recording", "paused"]:
+        with self._lock:
+            for sess in self._sessions.values():
+                if sess.state == "recording":
+                    return "recording"
+            for sess in self._sessions.values():
+                return sess.state
+            return "idle"
+
+    def _idle_status(self) -> dict[str, Any]:
         return {
-            "state": self.state,
-            "capture_mode": self.capture_mode,
-            "source_type": self.source_type,
-            "client_label": self.client_label,
-            "session": self.active_session,
+            "state": "idle",
+            "capture_mode": None,
+            "source_type": None,
+            "client_label": None,
+            "session": None,
             "vad": {
-                "energy_threshold": self._chunker.energy_threshold,
-                "silence_gap_sec": self._chunker.silence_gap_sec,
-                "min_speech_sec": self._chunker.min_speech_sec,
-                "max_chunk_sec": self._chunker.max_chunk_sec,
+                "energy_threshold": self.settings.energy_threshold,
+                "silence_gap_sec": self.settings.silence_gap_sec,
+                "min_speech_sec": self.settings.min_speech_sec,
+                "max_chunk_sec": self.settings.max_chunk_sec,
             },
             "visual": {
-                "recording": self.visual_recording,
-                "mode": self.visual_mode,
-                "target": self.visual_target,
-                "frame_count": self._visual_index,
+                "recording": False,
+                "mode": self.default_visual_mode,
+                "target": dict(self.default_visual_target),
+                "frame_count": 0,
             },
         }
+
+    def status_dict_for_ws(self, ws: WebSocket | None = None) -> dict[str, Any]:
+        with self._lock:
+            summaries = [s.summary_dict() for s in self._sessions.values()]
+            server_busy = any(s.capture_mode == "server" for s in self._sessions.values())
+            target_sess: LiveSession | None = None
+            if ws is not None:
+                bound_id = self._ws_session.get(ws)
+                if bound_id and bound_id in self._sessions:
+                    target_sess = self._sessions[bound_id]
+            elif self._sessions:
+                target_sess = next(iter(self._sessions.values()))
+
+        base = target_sess.status_dict() if target_sess is not None else self._idle_status()
+        base.update(
+            {
+                "active_count": len(summaries),
+                "max_sessions": self.settings.max_concurrent_live_sessions,
+                "server_capture_busy": server_busy,
+                "active_sessions": summaries,
+            }
+        )
+        return base
+
+    def status_dict(self) -> dict[str, Any]:
+        return self.status_dict_for_ws(None)
 
     async def register_client(self, ws: WebSocket) -> None:
         await ws.accept()
         with self._lock:
             self._clients.add(ws)
-        await ws.send_json({"type": "state", **self.status_dict()})
+        await ws.send_json({"type": "state", **self.status_dict_for_ws(ws)})
 
     async def unregister_client(self, ws: WebSocket) -> None:
-        should_stop = False
+        owned_sid: str | None = None
         with self._lock:
             self._clients.discard(ws)
-            if self._owner_ws is ws and self.capture_mode == "client" and self.state != "idle":
-                should_stop = True
-        if should_stop:
-            await asyncio.to_thread(self.stop_session)
+            self._ws_session.pop(ws, None)
+            for sid, sess in self._sessions.items():
+                if sess.owner_ws is ws and sess.capture_mode == "client":
+                    owned_sid = sid
+                    break
+        if owned_sid:
+            await asyncio.to_thread(self.stop_session, session_id=owned_sid)
+
+    def subscribe_client(self, ws: WebSocket, *, session_id: str | None) -> dict[str, Any]:
+        with self._lock:
+            if not session_id:
+                own_id = next(
+                    (sid for sid, s in self._sessions.items() if s.owner_ws is ws),
+                    None,
+                )
+                if own_id:
+                    self._ws_session[ws] = own_id
+                else:
+                    self._ws_session.pop(ws, None)
+            elif session_id in self._sessions:
+                self._ws_session[ws] = session_id
+            else:
+                raise RuntimeError("Selected live session is no longer active.")
+            return self.status_dict_for_ws(ws)
+
+    def _resolve_session(
+        self,
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+        prefer_server: bool = False,
+    ) -> LiveSession | None:
+        with self._lock:
+            if session_id:
+                return self._sessions.get(session_id)
+            if ws is not None:
+                bound = self._ws_session.get(ws)
+                if bound and bound in self._sessions:
+                    return self._sessions[bound]
+                for sess in self._sessions.values():
+                    if sess.owner_ws is ws:
+                        return sess
+            if prefer_server:
+                for sess in self._sessions.values():
+                    if sess.capture_mode == "server":
+                        return sess
+            if len(self._sessions) == 1:
+                return next(iter(self._sessions.values()))
+            return None
 
     def start_session(
         self,
@@ -170,183 +595,181 @@ class LiveCoordinator:
         visual_config: dict[str, Any] | None = None,
         client_label: str | None = None,
         owner_ws: WebSocket | None = None,
-    ) -> None:
+    ) -> str:
         with self._lock:
-            if self.state != "idle":
-                raise RuntimeError("A transcription session is already active. Stop it first.")
+            if owner_ws is not None and any(
+                s.owner_ws is owner_ws for s in self._sessions.values()
+            ):
+                raise RuntimeError(
+                    "This browser already has an active capture session. Stop it first."
+                )
+            limit = self.settings.max_concurrent_live_sessions
+            if len(self._sessions) >= limit:
+                raise RuntimeError(
+                    f"Maximum concurrent live sessions ({limit}) reached. Stop an active session first."
+                )
+            if mode == "server" and any(
+                s.capture_mode == "server" for s in self._sessions.values()
+            ):
+                raise RuntimeError(
+                    "Server Mac capture is already in use by another active session."
+                )
 
-            self._chunker = self._new_chunker(vad_config)
-            self._segment_index = 0
-            self._visual_index = 0
-            self._last_saved_sig = None
-            self._last_saved_monotonic = 0.0
-            self._session_started_monotonic = time.monotonic()
-
+            chunker = self._new_chunker(vad_config)
+            vmode = self.default_visual_mode
+            vtarget = dict(self.default_visual_target)
+            vrec = False
             if visual_config:
                 if "mode" in visual_config and visual_config["mode"] in ("change", "interval"):
-                    self.visual_mode = visual_config["mode"]
+                    vmode = visual_config["mode"]
                 if isinstance(visual_config.get("target"), dict):
-                    self.visual_target = self._sanitize_target(visual_config["target"])
+                    vtarget = self._sanitize_target(visual_config["target"])
                 if "recording" in visual_config:
-                    self.visual_recording = bool(visual_config["recording"])
+                    vrec = bool(visual_config["recording"])
 
-            self.capture_mode = mode
-            self.source_type = source
-            self.client_label = client_label if mode == "client" else socket.gethostname()
-            self._owner_ws = owner_ws if mode == "client" else None
-            self.active_session = self.cache.create_session(
+            resolved_label = (
+                (client_label or "Browser") if mode == "client" else socket.gethostname()
+            )
+            session_meta = self.cache.create_session(
                 capture_mode=mode,
                 source_type=source,
             )
+            session = LiveSession(
+                self,
+                settings=self.settings,
+                cache=self.cache,
+                engine=self.engine,
+                session_meta=session_meta,
+                mode=mode,
+                source=source,
+                client_label=resolved_label,
+                owner_ws=owner_ws,
+                chunker=chunker,
+                visual_recording=vrec,
+                visual_mode=vmode,
+                visual_target=vtarget,
+            )
+            session.start(device_id=device_id)
 
-            self._chunk_queue = queue.Queue()
-            self._worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
-            self._worker_thread.start()
+            self._sessions[session.session_id] = session
+            if owner_ws is not None:
+                self._ws_session[owner_ws] = session.session_id
 
-            self._meter_stop.clear()
-            self._meter_thread = threading.Thread(target=self._meter_loop, daemon=True)
-            self._meter_thread.start()
-
-            if mode == "server":
-                capture = ServerAudioCapture(
-                    self.settings,
-                    source=source,
-                    device_id=device_id,
-                    on_samples=self._ingest_float32,
-                    on_error=self._on_capture_error,
-                )
-                try:
-                    capture.start()
-                except Exception:
-                    self._cleanup_failed_start()
-                    raise
-                self._server_capture = capture
-
-            self.state = "recording"
-            should_start_visual = mode == "server" and self.visual_recording
-
-        if should_start_visual:
-            self._ensure_visual_thread()
-
-        # Preload Whisper in background so first utterance transcribes immediately
         threading.Thread(target=self._warmup_model, daemon=True).start()
-        self._broadcast({"type": "state", **self.status_dict()})
+        self._broadcast_state()
+        return session.session_id
 
-    def pause_session(self) -> None:
-        with self._lock:
-            if self.state != "recording":
-                return
-            self.state = "paused"
-            flushed = self._chunker.set_paused(True)
-            for chunk in flushed:
-                if self._chunk_queue is not None:
-                    self._chunk_queue.put(chunk)
-        self._broadcast({"type": "state", **self.status_dict()})
+    def pause_session(
+        self,
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            return
+        sess.pause()
+        self._broadcast_state()
 
-    def resume_session(self) -> None:
-        with self._lock:
-            if self.state != "paused":
-                return
-            self.state = "recording"
-            self._chunker.set_paused(False)
-        self._broadcast({"type": "state", **self.status_dict()})
+    def resume_session(
+        self,
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            return
+        sess.resume()
+        self._broadcast_state()
 
-    def stop_session(self) -> None:
-        with self._lock:
-            if self.state == "idle":
-                return
-            capture = self._server_capture
-            self._server_capture = None
-            chunk_queue = self._chunk_queue
-            worker = self._worker_thread
-            visual_thread = self._visual_thread
-            self._meter_stop.set()
-            self._visual_stop.set()
-
-        if capture is not None:
-            capture.stop()
-
-        if visual_thread is not None:
-            visual_thread.join(timeout=3.0)
-
-        with self._lock:
-            flushed = self._chunker.flush()
-            if chunk_queue is not None:
-                for chunk in flushed:
-                    chunk_queue.put(chunk)
-                chunk_queue.put(None)
-
-        if worker is not None:
-            worker.join(timeout=20.0)
-
-        if self._meter_thread is not None:
-            self._meter_thread.join(timeout=1.0)
+    def stop_session(
+        self,
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            return
+        sid = sess.session_id
+        sess.stop()
 
         with self._lock:
-            self.state = "idle"
-            self.capture_mode = None
-            self.source_type = None
-            self.client_label = None
-            self._owner_ws = None
-            self._chunk_queue = None
-            self._worker_thread = None
-            self._meter_thread = None
-            self._visual_thread = None
-            self.visual_recording = False
+            self._sessions.pop(sid, None)
+            stale_ws = [client for client, bound in self._ws_session.items() if bound == sid]
+            for client in stale_ws:
+                self._ws_session.pop(client, None)
+            any_remaining = bool(self._sessions)
 
-        if not self.settings.keep_model_loaded:
+        if not any_remaining and not self.settings.keep_model_loaded:
             self.engine.unload()
 
-        self._broadcast({"type": "state", **self.status_dict()})
+        self._broadcast_state()
 
-    def update_vad(self, vad_config: dict[str, Any]) -> None:
-        with self._lock:
-            self._chunker.update_params(
-                energy_threshold=vad_config.get("energy_threshold"),
-                silence_gap_sec=vad_config.get("silence_gap_sec"),
-                min_speech_sec=vad_config.get("min_speech_sec"),
-                max_chunk_sec=vad_config.get("max_chunk_sec"),
-            )
-        self._broadcast({"type": "state", **self.status_dict()})
+    def stop_all_sessions(self) -> None:
+        for sid in self.active_session_ids:
+            self.stop_session(session_id=sid)
 
-    def update_visual(self, visual_config: dict[str, Any]) -> None:
-        should_start = False
-        should_stop = False
-        with self._lock:
-            if "mode" in visual_config and visual_config["mode"] in ("change", "interval"):
-                self.visual_mode = visual_config["mode"]
-            if isinstance(visual_config.get("target"), dict):
-                self.visual_target = self._sanitize_target(visual_config["target"])
-            if "recording" in visual_config:
-                next_rec = bool(visual_config["recording"])
-                if next_rec != self.visual_recording:
-                    self.visual_recording = next_rec
-                    if self.capture_mode == "server" and self.state != "idle":
-                        should_start = next_rec
-                        should_stop = not next_rec
+    def update_vad(
+        self,
+        vad_config: dict[str, Any],
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            return
+        sess.update_vad(vad_config)
+        self._broadcast_state()
 
+    def update_visual(
+        self,
+        visual_config: dict[str, Any],
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            with self._lock:
+                if "mode" in visual_config and visual_config["mode"] in ("change", "interval"):
+                    self.default_visual_mode = visual_config["mode"]
+                if isinstance(visual_config.get("target"), dict):
+                    self.default_visual_target = self._sanitize_target(visual_config["target"])
+            self._broadcast_state()
+            return
+
+        should_start, should_stop = sess.update_visual(visual_config)
         if should_stop:
-            self._stop_visual_thread()
+            sess.stop_visual_thread()
         elif should_start:
-            self._ensure_visual_thread()
-        self._broadcast({"type": "state", **self.status_dict()})
+            sess.ensure_visual_thread()
+        self._broadcast_state()
 
-    def grab_server_frame(self, *, trigger: FrameTrigger = "manual") -> dict[str, Any]:
-        with self._lock:
-            if self.state == "idle" or not self.active_session:
-                raise RuntimeError("Start a live session before grabbing a screen frame.")
-            if self.capture_mode != "server":
-                raise RuntimeError("Server frame grab is only available in Server Mac mode.")
-            session_id = self.active_session["session_id"]
-            target = dict(self.visual_target)
-
+    def grab_server_frame(
+        self,
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+        trigger: FrameTrigger = "manual",
+    ) -> dict[str, Any]:
+        sess = self._resolve_session(session_id=session_id, ws=ws, prefer_server=True)
+        if sess is None:
+            raise RuntimeError("Start a live session before grabbing a screen frame.")
+        if sess.capture_mode != "server":
+            raise RuntimeError("Server frame grab is only available in Server Mac mode.")
+        with sess._lock:
+            target = dict(sess.visual_target)
+            sid = sess.session_id
         raw_bytes, label = grab_mac_target_jpeg(
             self.settings,
             target_type=target["target_type"],
             target_id=int(target["target_id"]),
         )
         return self.ingest_frame_bytes(
-            session_id,
+            sid,
             raw_bytes,
             trigger=trigger,
             capture_mode="server",
@@ -363,29 +786,39 @@ class LiveCoordinator:
         target_label: str = "Browser Screen",
         elapsed_ms: int | None = None,
     ) -> dict[str, Any]:
-        with self._visual_grab_lock:
-            with self._lock:
-                active_id = self.active_session_id
-                is_active = active_id == session_id
-                current_count = self._visual_index if is_active else len(
-                    self.cache.list_session_frames(session_id)
-                )
+        with self._lock:
+            sess = self._sessions.get(session_id)
+
+        grab_lock = sess.visual_grab_lock if sess is not None else threading.Lock()
+        with grab_lock:
+            if sess is not None:
+                with sess._lock:
+                    is_active = sess.state != "idle"
+                    current_count = sess.visual_index
+                    prev_sig = sess.last_saved_sig
+                    last_saved_t = sess.last_saved_monotonic
                 if current_count >= self.settings.visual_max_frames_per_session:
                     return {
                         "saved": False,
                         "skipped": True,
                         "reason": f"Reached max frames limit ({self.settings.visual_max_frames_per_session})",
                     }
-                prev_sig = self._last_saved_sig if is_active else None
-                last_saved_t = self._last_saved_monotonic if is_active else 0.0
-                if elapsed_ms is None:
-                    ts_ms = (
-                        int((time.monotonic() - self._session_started_monotonic) * 1000)
-                        if is_active and self._session_started_monotonic > 0
-                        else 0
-                    )
-                else:
-                    ts_ms = max(0, int(elapsed_ms))
+                ts_ms = (
+                    sess.active_elapsed_ms()
+                    if elapsed_ms is None and is_active
+                    else max(0, int(elapsed_ms or 0))
+                )
+            else:
+                current_count = len(self.cache.list_session_frames(session_id))
+                if current_count >= self.settings.visual_max_frames_per_session:
+                    return {
+                        "saved": False,
+                        "skipped": True,
+                        "reason": f"Reached max frames limit ({self.settings.visual_max_frames_per_session})",
+                    }
+                prev_sig = None
+                last_saved_t = 0.0
+                ts_ms = max(0, int(elapsed_ms or 0))
 
             sig = compute_signature(image_bytes)
             diff_score = 1.0
@@ -416,14 +849,14 @@ class LiveCoordinator:
                         "diff_score": diff_score,
                     }
 
-            with self._lock:
-                if is_active:
-                    if self.active_session_id != session_id:
+            if sess is not None:
+                with sess._lock:
+                    if sess.state == "idle":
                         return {"saved": False, "skipped": True, "reason": "session_ended"}
-                    self._visual_index += 1
-                    frame_idx = self._visual_index
-                else:
-                    frame_idx = len(self.cache.list_session_frames(session_id)) + 1
+                    sess.visual_index += 1
+                    frame_idx = sess.visual_index
+            else:
+                frame_idx = len(self.cache.list_session_frames(session_id)) + 1
 
             record, saved_sig = self.cache.save_session_frame(
                 session_id,
@@ -437,22 +870,23 @@ class LiveCoordinator:
                 signature=sig,
             )
 
-            with self._lock:
-                if self.active_session_id == session_id:
-                    self._last_saved_sig = saved_sig
-                    self._last_saved_monotonic = time.monotonic()
+            if sess is not None:
+                with sess._lock:
+                    sess.last_saved_sig = saved_sig
+                    sess.last_saved_monotonic = time.monotonic()
 
             payload = {
                 **record.to_dict(),
                 "elapsed_clock": format_ms_clock(record.timestamp_ms),
                 "url": f"/api/sessions/{session_id}/frames/{record.filename}",
             }
-            self._broadcast(
+            self._broadcast_session(
+                session_id,
                 {
                     "type": "frame",
                     "session_id": session_id,
                     "frame": payload,
-                }
+                },
             )
             return {"saved": True, "skipped": False, "frame": payload}
 
@@ -466,94 +900,21 @@ class LiveCoordinator:
         label = str(raw.get("label") or ("Primary Display" if ttype == "display" else f"Window {tid}"))
         return {"target_type": ttype, "target_id": tid, "label": label}
 
-    def _ensure_visual_thread(self) -> None:
-        with self._lock:
-            if self._visual_thread is not None and self._visual_thread.is_alive():
-                return
-            self._visual_stop.clear()
-            thread = threading.Thread(target=self._visual_loop, daemon=True)
-            self._visual_thread = thread
-            thread.start()
-
-    def _stop_visual_thread(self) -> None:
-        with self._lock:
-            thread = self._visual_thread
-            self._visual_stop.set()
-        if thread is not None:
-            thread.join(timeout=3.0)
-        with self._lock:
-            self._visual_thread = None
-
-    def _visual_loop(self) -> None:
-        # Capture an immediate baseline frame when started, then poll on interval
-        first_tick = True
-        while not self._visual_stop.is_set():
-            with self._lock:
-                state = self.state
-                mode = self.capture_mode
-                rec = self.visual_recording
-                vmode = self.visual_mode
-                session_id = self.active_session_id
-                target = dict(self.visual_target)
-
-            if state == "idle" or mode != "server" or not rec or not session_id:
-                break
-
-            if state == "recording":
-                try:
-                    raw_bytes, label = grab_mac_target_jpeg(
-                        self.settings,
-                        target_type=target["target_type"],
-                        target_id=int(target["target_id"]),
-                    )
-                    self.ingest_frame_bytes(
-                        session_id,
-                        raw_bytes,
-                        trigger=vmode,
-                        capture_mode="server",
-                        target_label=label,
-                    )
-                except Exception as exc:
-                    self._broadcast({"type": "error", "message": f"Visual capture error: {exc}"})
-                    if "no longer visible" in str(exc).lower():
-                        with self._lock:
-                            self.visual_recording = False
-                        self._broadcast({"type": "state", **self.status_dict()})
-                        break
-
-            wait_sec = (
-                self.settings.visual_fixed_interval_sec
-                if vmode == "interval"
-                else self.settings.visual_poll_interval_sec
-            )
-            if first_tick:
-                first_tick = False
-            if self._visual_stop.wait(max(0.5, wait_sec)):
-                break
-
     def ingest_client_pcm16(self, raw_bytes: bytes, ws: WebSocket) -> None:
         with self._lock:
-            if (
-                self.state != "recording"
-                or self.capture_mode != "client"
-                or self._owner_ws is not ws
-            ):
-                return
+            sess: LiveSession | None = None
+            for candidate in self._sessions.values():
+                if candidate.capture_mode == "client" and candidate.owner_ws is ws:
+                    sess = candidate
+                    break
+        if sess is None:
+            return
         usable = len(raw_bytes) - (len(raw_bytes) % 2)
         if usable <= 0:
             return
         pcm16 = np.frombuffer(raw_bytes[:usable], dtype="<i2")
         samples = pcm16.astype(np.float32) / 32768.0
-        self._ingest_float32(samples)
-
-    def _ingest_float32(self, samples: np.ndarray) -> None:
-        with self._lock:
-            if self.state != "recording" or self._chunk_queue is None:
-                return
-            chunks = self._chunker.push_samples(samples)
-            q = self._chunk_queue
-        for chunk in chunks:
-            q.put(chunk)
+        sess.ingest_float32(samples)
 
     def _new_chunker(self, overrides: dict[str, Any] | None = None) -> SilenceChunker:
         cfg = overrides or {}
@@ -566,96 +927,58 @@ class LiveCoordinator:
             pre_roll_sec=self.settings.pre_roll_sec,
         )
 
-    def _cleanup_failed_start(self) -> None:
-        self._meter_stop.set()
-        if self._chunk_queue is not None:
-            self._chunk_queue.put(None)
-        self.state = "idle"
-        self.capture_mode = None
-        self.source_type = None
-        self.client_label = None
-        self._owner_ws = None
-        self.active_session = None
-
     def _warmup_model(self) -> None:
         try:
             self.engine.ensure_loaded()
-            self._broadcast({"type": "model", **self.engine.status()})
+            self._broadcast_all({"type": "model", **self.engine.status()})
         except Exception as exc:
-            self._broadcast({"type": "error", "message": f"Model load failed: {exc}"})
+            self._broadcast_all({"type": "error", "message": f"Model load failed: {exc}"})
 
-    def _worker_loop(self) -> None:
-        q = self._chunk_queue
-        if q is None:
-            return
-        while True:
-            chunk = q.get()
-            if chunk is None:
-                break
-            try:
-                result = self.engine.transcribe_array(
-                    chunk.samples,
-                    return_timestamps=False,
-                    condition_on_previous_text=False,
-                )
-                text = result.text.strip()
-                if not text:
-                    continue
-
-                with self._lock:
-                    session_id = self.active_session_id
-                    source_label = f"{self.capture_mode}:{self.source_type}"
-                    self._segment_index += 1
-                    idx = self._segment_index
-
-                seg = TranscriptSegment(
-                    index=idx,
-                    start_ms=chunk.start_ms,
-                    end_ms=chunk.end_ms,
-                    wall_time=datetime.now().strftime("%H:%M:%S"),
-                    source=source_label,
-                    text=text,
-                )
-                if session_id:
-                    self.cache.append_segment(session_id, seg)
-
-                self._broadcast(
-                    {
-                        "type": "segment",
-                        "session_id": session_id,
-                        "segment": {
-                            **seg.to_dict(),
-                            "elapsed_clock": format_ms_clock(seg.start_ms),
-                            "inference_ms": result.inference_ms,
-                        },
-                    }
-                )
-            except Exception as exc:
-                self._broadcast({"type": "error", "message": f"Transcription error: {exc}"})
-
-    def _meter_loop(self) -> None:
-        while not self._meter_stop.wait(0.08):
-            if self.state != "recording":
-                continue
-            meter = self._chunker.latest_meter
-            self._broadcast(
-                {
-                    "type": "meter",
-                    "rms": round(meter.rms, 5),
-                    "is_speech": meter.is_speech,
-                }
-            )
-
-    def _on_capture_error(self, message: str) -> None:
-        self._broadcast({"type": "error", "message": message})
-
-    def _broadcast(self, payload: dict[str, Any]) -> None:
+    def _broadcast_state(self) -> None:
         loop = self._loop
         if loop is None or loop.is_closed():
             return
-        asyncio.run_coroutine_threadsafe(self._async_broadcast(payload), loop)
+        asyncio.run_coroutine_threadsafe(self._async_broadcast_state(), loop)
 
-    async def _async_broadcast(self, payload: dict[str, Any]) -> None:
+    async def _async_broadcast_state(self) -> None:
+        with self._lock:
+            targets = list(self._clients)
+        for ws in targets:
+            try:
+                await ws.send_json({"type": "state", **self.status_dict_for_ws(ws)})
+            except Exception:
+                with self._lock:
+                    self._clients.discard(ws)
+                    self._ws_session.pop(ws, None)
+
+    def _broadcast_session(self, session_id: str, payload: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self._async_broadcast_session(session_id, payload), loop)
+
+    async def _async_broadcast_session(self, session_id: str, payload: dict[str, Any]) -> None:
+        with self._lock:
+            targets = [
+                ws
+                for ws in self._clients
+                if self._ws_session.get(ws) == session_id
+            ]
+        for ws in targets:
+            try:
+                await ws.send_json(payload)
+            except Exception:
+                with self._lock:
+                    self._clients.discard(ws)
+                    self._ws_session.pop(ws, None)
+
+    def _broadcast_all(self, payload: dict[str, Any]) -> None:
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        asyncio.run_coroutine_threadsafe(self._async_broadcast_all(payload), loop)
+
+    async def _async_broadcast_all(self, payload: dict[str, Any]) -> None:
         with self._lock:
             targets = list(self._clients)
         for ws in targets:
@@ -664,6 +987,7 @@ class LiveCoordinator:
             except Exception:
                 with self._lock:
                     self._clients.discard(ws)
+                    self._ws_session.pop(ws, None)
 
 
 def create_app(
@@ -687,7 +1011,7 @@ def create_app(
         if preload:
             threading.Thread(target=whisper_engine.ensure_loaded, daemon=True).start()
         yield
-        coordinator.stop_session()
+        coordinator.stop_all_sessions()
 
     app = FastAPI(title="local-transcribe", version="0.1.0", lifespan=lifespan)
     app.state.settings = cfg
@@ -746,9 +1070,11 @@ def create_app(
         }
 
     @app.post("/api/live/visual/grab")
-    async def grab_live_visual_frame():
+    async def grab_live_visual_frame(session_id: str | None = Query(default=None)):
         try:
-            return await asyncio.to_thread(coordinator.grab_server_frame, trigger="manual")
+            return await asyncio.to_thread(
+                coordinator.grab_server_frame, session_id=session_id, trigger="manual"
+            )
         except RuntimeError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
 
@@ -759,10 +1085,10 @@ def create_app(
 
     @app.post("/api/model/unload")
     async def unload_model():
-        if coordinator.state != "idle":
+        if coordinator.active_session_ids:
             raise HTTPException(
                 status_code=409,
-                detail="Stop the active recording before unloading the model.",
+                detail="Stop all active recordings before unloading the model.",
             )
         await asyncio.to_thread(whisper_engine.unload)
         return whisper_engine.status()
@@ -896,7 +1222,7 @@ def create_app(
     async def clear_cache(req: ClearCacheRequest):
         return cache.clear_cache(
             req.scope,
-            exclude_session_id=coordinator.active_session_id,
+            exclude_session_ids=coordinator.active_session_ids,
             exclude_job_id=srt_manager.active_job_id,
         )
 
@@ -1029,18 +1355,49 @@ def create_app(
                             client_label=data.get("client_label"),
                             owner_ws=ws,
                         )
+                    elif action == "subscribe":
+                        new_state = coordinator.subscribe_client(
+                            ws, session_id=data.get("session_id")
+                        )
+                        await ws.send_json({"type": "state", **new_state})
                     elif action == "pause":
-                        await asyncio.to_thread(coordinator.pause_session)
+                        await asyncio.to_thread(
+                            coordinator.pause_session,
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
                     elif action == "resume":
-                        await asyncio.to_thread(coordinator.resume_session)
+                        await asyncio.to_thread(
+                            coordinator.resume_session,
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
                     elif action == "stop":
-                        await asyncio.to_thread(coordinator.stop_session)
+                        await asyncio.to_thread(
+                            coordinator.stop_session,
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
                     elif action == "update_config":
-                        coordinator.update_vad(data.get("vad") or {})
+                        coordinator.update_vad(
+                            data.get("vad") or {},
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
                     elif action == "visual_config":
-                        await asyncio.to_thread(coordinator.update_visual, data.get("visual") or {})
+                        await asyncio.to_thread(
+                            coordinator.update_visual,
+                            data.get("visual") or {},
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
                     elif action == "visual_grab":
-                        await asyncio.to_thread(coordinator.grab_server_frame, trigger="manual")
+                        await asyncio.to_thread(
+                            coordinator.grab_server_frame,
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                            trigger="manual",
+                        )
                     elif action == "ping":
                         await ws.send_json({"type": "pong"})
                 except Exception as exc:

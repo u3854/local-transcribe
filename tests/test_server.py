@@ -384,3 +384,121 @@ def test_server_manual_visual_grab_endpoint(tmp_path: Path, monkeypatch) -> None
                 msg = ws.receive_json()
                 if msg["type"] == "state" and msg["state"] == "idle":
                     break
+
+
+def _wait_ws_type(ws, wanted_type: str, predicate=None, timeout: float = 3.0) -> dict:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        msg = ws.receive_json()
+        if msg.get("type") == wanted_type and (predicate is None or predicate(msg)):
+            return msg
+    raise AssertionError(f"Timed out waiting for WS message type={wanted_type}")
+
+
+def test_concurrent_clients_isolated_and_capped(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_MAX_LIVE_SESSIONS", "2")
+    settings = load_settings(project_root=tmp_path)
+    engine = DummyWhisperEngine()
+    app = create_app(settings, engine=engine)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live") as ws1:
+            init1 = ws1.receive_json()
+            assert init1["max_sessions"] == 2
+            ws1.send_json(
+                {
+                    "action": "start",
+                    "mode": "client",
+                    "source": "mic",
+                    "client_label": "Windows-Edge",
+                    "vad": {"silence_gap_sec": 0.4, "min_speech_sec": 0.2},
+                }
+            )
+            s1_state = _wait_ws_type(ws1, "state", lambda m: m["state"] == "recording")
+            sid1 = s1_state["session"]["session_id"]
+
+            with client.websocket_connect("/ws/live") as ws2:
+                init2 = ws2.receive_json()
+                assert init2["state"] == "idle"
+                assert init2["active_count"] == 1
+
+                ws2.send_json(
+                    {
+                        "action": "start",
+                        "mode": "client",
+                        "source": "system",
+                        "client_label": "Mac-Browser",
+                    }
+                )
+                s2_state = _wait_ws_type(ws2, "state", lambda m: m["state"] == "recording")
+                sid2 = s2_state["session"]["session_id"]
+                assert sid2 != sid1
+                assert s2_state["active_count"] == 2
+
+                # Third concurrent client exceeds max_concurrent_live_sessions=2
+                with client.websocket_connect("/ws/live") as ws3:
+                    ws3.receive_json()
+                    ws3.send_json({"action": "start", "mode": "client", "source": "mic"})
+                    err3 = _wait_ws_type(ws3, "error")
+                    assert "Maximum concurrent live sessions (2)" in err3["message"]
+
+                # Audio on ws1 transcribes ONLY into sid1
+                t = np.linspace(0, 0.5, int(0.5 * 16000), endpoint=False, dtype=np.float32)
+                tone = (0.25 * np.sin(2 * np.pi * 440.0 * t) * 32767).astype("<i2")
+                silence = np.zeros(int(0.5 * 16000), dtype="<i2")
+                ws1.send_bytes(tone.tobytes())
+                ws1.send_bytes(silence.tobytes())
+
+                seg1 = _wait_ws_type(ws1, "segment")
+                assert seg1["session_id"] == sid1
+                assert len(client.get(f"/api/sessions/{sid2}").json()["segments"]) == 0
+
+                # Clearing sessions cache must protect BOTH active concurrent sessions
+                client.post("/api/cache/clear", json={"scope": "sessions"})
+                listed_ids = {
+                    s["session_id"] for s in client.get("/api/sessions").json()["sessions"]
+                }
+                assert {sid1, sid2}.issubset(listed_ids)
+
+                # Stopping ws1 leaves ws2 recording
+                ws1.send_json({"action": "stop"})
+                _wait_ws_type(ws1, "state", lambda m: m["state"] == "idle")
+                ws2_after = _wait_ws_type(ws2, "state", lambda m: m["active_count"] == 1)
+                assert ws2_after["state"] == "recording"
+
+                ws2.send_json({"action": "stop"})
+                _wait_ws_type(ws2, "state", lambda m: m["state"] == "idle")
+
+
+def test_second_server_capture_rejected(tmp_path: Path, monkeypatch) -> None:
+    class FakeServerAudioCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setattr("local_transcribe.server.app.ServerAudioCapture", FakeServerAudioCapture)
+    settings = load_settings(project_root=tmp_path)
+    app = create_app(settings, engine=DummyWhisperEngine())
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live") as ws1:
+            ws1.receive_json()
+            ws1.send_json({"action": "start", "mode": "server", "source": "mic"})
+            _wait_ws_type(ws1, "state", lambda m: m["state"] == "recording")
+
+            with client.websocket_connect("/ws/live") as ws2:
+                init2 = ws2.receive_json()
+                assert init2["server_capture_busy"] is True
+                ws2.send_json({"action": "start", "mode": "server", "source": "mic"})
+                err2 = _wait_ws_type(ws2, "error")
+                assert "Server Mac capture is already in use" in err2["message"]
+
+            ws1.send_json({"action": "stop"})
+            _wait_ws_type(ws1, "state", lambda m: m["state"] == "idle")

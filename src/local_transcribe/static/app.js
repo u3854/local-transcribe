@@ -9,6 +9,11 @@ const state = {
     source_type: null,
     session: null,
     lastSessionId: null,
+    activeCount: 0,
+    maxSessions: 2,
+    serverCaptureBusy: false,
+    activeSessions: [],
+    triedReattach: false,
   },
   viewingSessionId: "__live__",
   segments: [],
@@ -42,6 +47,8 @@ const state = {
     frames: [],
     stripCollapsed: false,
     sessionStartMonotonic: 0,
+    pausedStarted: 0,
+    pausedTotalMs: 0,
   },
   srt: {
     selectedFile: null,
@@ -314,17 +321,33 @@ function syncSelectedVisualTarget() {
   };
 }
 
+async function loadSessionData(sessionId, { intoLiveView = false } = {}) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+  if (!res.ok) return;
+  const data = await res.json();
+  state.segments = data.segments || [];
+  state.visual.frames = data.frames || [];
+  if (intoLiveView) {
+    state.viewingSessionId = "__live__";
+  }
+  renderTranscript();
+  renderLiveVisualStrip();
+}
+
 async function refreshSessions() {
   try {
     const res = await fetch("/api/sessions");
     const data = await res.json();
     const sel = $("session-select");
     const prev = sel.value;
+    const activeIds = new Set((state.live.activeSessions || []).map((s) => s.session_id));
     sel.innerHTML = '<option value="__live__">Current Live Session</option>';
     for (const s of data.sessions || []) {
       const opt = document.createElement("option");
       opt.value = s.session_id;
-      opt.textContent = `${s.created_at} (${s.capture_mode}/${s.source_type} · ${s.segment_count})`;
+      const isLive = activeIds.has(s.session_id);
+      const prefix = isLive ? "LIVE · " : "";
+      opt.textContent = `${prefix}${s.created_at} (${s.capture_mode}/${s.source_type} · ${s.segment_count})`;
       sel.appendChild(opt);
     }
     if ([...sel.options].some((o) => o.value === prev)) {
@@ -364,6 +387,7 @@ function connectWebSocket() {
   };
 
   ws.onclose = () => {
+    state.live.triedReattach = false;
     stopClientAudioCapture();
     setTimeout(connectWebSocket, 1500);
   };
@@ -371,13 +395,44 @@ function connectWebSocket() {
 
 function handleLiveState(msg) {
   const prevSessionId = state.live.session?.session_id || state.live.lastSessionId;
+  const activeSessions = msg.active_sessions || [];
+  const activeCount = msg.active_count ?? activeSessions.length;
+  const maxSessions = msg.max_sessions ?? state.config?.max_concurrent_live_sessions ?? 2;
+  const serverBusy = Boolean(msg.server_capture_busy);
+
   state.live = {
     state: msg.state,
     capture_mode: msg.capture_mode,
     source_type: msg.source_type,
     session: msg.session,
     lastSessionId: msg.session?.session_id || prevSessionId,
+    activeCount,
+    maxSessions,
+    serverCaptureBusy: serverBusy,
+    activeSessions,
+    triedReattach: state.live.triedReattach,
   };
+
+  // Re-attach on page refresh if this tab was controlling an active Server Mac session
+  if (!state.live.triedReattach) {
+    state.live.triedReattach = true;
+    if (msg.state === "idle") {
+      const savedSid = sessionStorage.getItem("localTranscribeServerSessionId");
+      if (savedSid && activeSessions.some((s) => s.session_id === savedSid)) {
+        state.ws?.send(JSON.stringify({ action: "subscribe", session_id: savedSid }));
+        loadSessionData(savedSid, { intoLiveView: true });
+        return;
+      }
+      sessionStorage.removeItem("localTranscribeServerSessionId");
+    }
+  }
+
+  if (msg.state !== "idle" && msg.capture_mode === "server" && msg.session?.session_id) {
+    sessionStorage.setItem("localTranscribeServerSessionId", msg.session.session_id);
+  } else if (msg.state === "idle") {
+    sessionStorage.removeItem("localTranscribeServerSessionId");
+  }
+
   if (msg.vad) {
     applyVadValuesToInputs(msg.vad);
   }
@@ -395,7 +450,15 @@ function handleLiveState(msg) {
 
   if (msg.state === "idle") {
     pill.classList.add("capture-idle");
-    pillText.textContent = "IDLE — NO ACTIVE CAPTURE";
+    if (activeCount > 0) {
+      pillText.textContent = `IDLE (${activeCount}/${maxSessions} LIVE ELSEWHERE)`;
+      pill.title = activeSessions
+        .map((s) => `${s.client_label || s.capture_mode} (${s.capture_mode}/${s.source_type})`)
+        .join(", ");
+    } else {
+      pillText.textContent = `IDLE — NO ACTIVE CAPTURE (0/${maxSessions})`;
+      pill.title = "";
+    }
     $("start-stop-btn").classList.remove("recording");
     $("start-stop-label").textContent = "Start";
     $("pause-resume-btn").disabled = true;
@@ -403,12 +466,24 @@ function handleLiveState(msg) {
     stopClientVisualLoop();
     stopClientAudioCapture();
     state.visual.sessionStartMonotonic = 0;
+    state.visual.pausedStarted = 0;
+    state.visual.pausedTotalMs = 0;
     handleMeter({ rms: 0, is_speech: false });
     refreshStatus();
     refreshSessions();
   } else {
     if (!state.visual.sessionStartMonotonic) {
       state.visual.sessionStartMonotonic = performance.now();
+      state.visual.pausedStarted = 0;
+      state.visual.pausedTotalMs = 0;
+    }
+    if (msg.state === "paused") {
+      if (!state.visual.pausedStarted) {
+        state.visual.pausedStarted = performance.now();
+      }
+    } else if (state.visual.pausedStarted) {
+      state.visual.pausedTotalMs += Math.max(0, performance.now() - state.visual.pausedStarted);
+      state.visual.pausedStarted = 0;
     }
     const isClient = msg.capture_mode === "client";
     pill.classList.add(isClient ? "capture-client" : "capture-server");
@@ -418,7 +493,9 @@ function handleLiveState(msg) {
     const where = isClient ? "THIS BROWSER (CLIENT)" : "SERVER MAC (HOST)";
     const src = (msg.source_type || "").toUpperCase();
     const stateTag = msg.state === "paused" ? " [PAUSED]" : "";
-    pillText.textContent = `CAPTURING ON ${where} · ${src}${stateTag}`;
+    const countTag = activeCount > 1 ? ` · ${activeCount}/${maxSessions}` : "";
+    pillText.textContent = `CAPTURING ON ${where} · ${src}${stateTag}${countTag}`;
+    pill.title = "";
 
     $("start-stop-btn").classList.add("recording");
     $("start-stop-label").textContent = "Stop";
@@ -430,6 +507,7 @@ function handleLiveState(msg) {
     } else if (isClient && !state.visual.recording) {
       stopClientVisualLoop();
     }
+    refreshSessions();
   }
 
   updateCaptureModeUI();
@@ -437,12 +515,18 @@ function handleLiveState(msg) {
 
 function handleNewSegment(msg) {
   if (state.viewingSessionId !== "__live__") return;
+  if (msg.session_id && state.live.session?.session_id && msg.session_id !== state.live.session.session_id) {
+    return;
+  }
   state.segments.push(msg.segment);
   renderTranscript();
 }
 
 function handleNewFrame(msg) {
   if (state.viewingSessionId !== "__live__") return;
+  if (msg.session_id && state.live.session?.session_id && msg.session_id !== state.live.session.session_id) {
+    return;
+  }
   if (msg.frame) {
     state.visual.frames.push(msg.frame);
     renderLiveVisualStrip();
@@ -450,6 +534,9 @@ function handleNewFrame(msg) {
 }
 
 function handleMeter(msg) {
+  if (msg.session_id && state.live.session?.session_id && msg.session_id !== state.live.session.session_id) {
+    return;
+  }
   const pct = Math.min(100, (msg.rms / 0.12) * 100);
   $("meter-bar").style.width = `${pct}%`;
   const badge = $("speech-indicator");
@@ -462,6 +549,8 @@ function updateCaptureModeUI() {
   const source = selectedSource();
   const isIdle = state.live.state === "idle";
   const insecureBrowser = mode === "client" && !window.isSecureContext;
+  const limitReached = isIdle && state.live.activeCount >= state.live.maxSessions;
+  const serverBusyBlocked = isIdle && mode === "server" && state.live.serverCaptureBusy;
 
   $("client-source-hint").hidden = mode !== "client";
   $("server-device-box").hidden = !(mode === "server" && (source === "mic" || source === "both"));
@@ -478,7 +567,13 @@ function updateCaptureModeUI() {
   });
   $("server-device-select").disabled = !isIdle;
 
-  $("start-stop-btn").disabled = isIdle && insecureBrowser;
+  const startBtn = $("start-stop-btn");
+  startBtn.disabled = isIdle && (insecureBrowser || limitReached || serverBusyBlocked);
+  startBtn.title = limitReached
+    ? `Maximum concurrent sessions (${state.live.maxSessions}) active`
+    : serverBusyBlocked
+      ? "Server Mac capture is already in use by another active session"
+      : "";
   updateVisualControlsUI();
 }
 
@@ -519,6 +614,15 @@ async function toggleStartStop() {
   const source = selectedSource();
   const vad = readVadFromInputs();
 
+  if (state.live.activeCount >= state.live.maxSessions) {
+    showToast(`Maximum concurrent live sessions (${state.live.maxSessions}) already active.`, true);
+    return;
+  }
+  if (mode === "server" && state.live.serverCaptureBusy) {
+    showToast("Server Mac capture is already in use by another active session.", true);
+    return;
+  }
+
   if (mode === "client") {
     if (!window.isSecureContext) {
       showToast("Client capture requires HTTPS or localhost.", true);
@@ -540,6 +644,8 @@ async function toggleStartStop() {
   state.segments = [];
   state.visual.frames = [];
   state.visual.sessionStartMonotonic = performance.now();
+  state.visual.pausedStarted = 0;
+  state.visual.pausedTotalMs = 0;
   renderTranscript();
   renderLiveVisualStrip();
 
@@ -574,6 +680,10 @@ async function startClientAudioCapture(source) {
   stopClientAudioCapture();
   const streams = [];
 
+  // Create AudioContext synchronously inside the user gesture before async pickers
+  const ctx = new AudioContext();
+  state.clientAudio = { ctx, workletNode: null, streams };
+
   if (source === "mic" || source === "both") {
     const micStream = await navigator.mediaDevices.getUserMedia({
       audio: {
@@ -593,13 +703,26 @@ async function startClientAudioCapture(source) {
         echoCancellation: false,
         noiseSuppression: false,
         autoGainControl: false,
-        systemAudio: "include",
       },
+      systemAudio: "include",
     });
     if (displayStream.getAudioTracks().length === 0) {
+      const surface = displayStream.getVideoTracks()[0]?.getSettings?.().displaySurface;
       displayStream.getTracks().forEach((t) => t.stop());
       streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
-      throw new Error("No audio track shared. Check 'Also share system audio'.");
+      if (/Firefox/i.test(navigator.userAgent)) {
+        throw new Error(
+          "Firefox does not support sharing system or tab audio in getDisplayMedia(). Use Edge/Chrome for client System Audio, or use Mic / Server Mac mode here."
+        );
+      }
+      if (surface === "window") {
+        throw new Error(
+          "Window sharing on Windows/Edge usually has no audio. Share 'Entire Screen' (or an Edge Tab) and enable 'Also share system audio'."
+        );
+      }
+      throw new Error(
+        "No audio track shared. Select 'Entire Screen' or an Edge Tab and check 'Also share system audio'."
+      );
     }
     // Keep displayStream's video track alive for zero-prompt screen grabs / visual cues
     if (displayStream.getVideoTracks().length > 0) {
@@ -608,7 +731,9 @@ async function startClientAudioCapture(source) {
     streams.push(displayStream);
   }
 
-  const ctx = new AudioContext();
+  if (ctx.state === "suspended") {
+    await ctx.resume();
+  }
   await ctx.audioWorklet.addModule("/static/pcm-worklet.js");
   const workletNode = new AudioWorkletNode(ctx, "pcm16-downsample-processor", {
     processorOptions: { targetSampleRate: 16000 },
@@ -619,7 +744,8 @@ async function startClientAudioCapture(source) {
   mixerGain.gain.value = streams.length > 1 ? 0.65 : 1.0;
 
   for (const s of streams) {
-    const srcNode = ctx.createMediaStreamSource(s);
+    const audioOnly = new MediaStream(s.getAudioTracks());
+    const srcNode = ctx.createMediaStreamSource(audioOnly);
     srcNode.connect(mixerGain);
     s.getAudioTracks().forEach((track) => {
       track.onended = () => {
@@ -767,9 +893,17 @@ async function captureAndUploadClientFrame(trigger) {
   form.append("file", blob, "frame.jpg");
   form.append("trigger", trigger);
   form.append("target_label", "Browser Screen Share");
-  const elapsedMs = state.visual.sessionStartMonotonic
-    ? Math.round(performance.now() - state.visual.sessionStartMonotonic)
-    : 0;
+  let elapsedMs = 0;
+  if (state.visual.sessionStartMonotonic) {
+    const nowRef =
+      state.live.state === "paused" && state.visual.pausedStarted
+        ? state.visual.pausedStarted
+        : performance.now();
+    elapsedMs = Math.max(
+      0,
+      Math.round(nowRef - state.visual.sessionStartMonotonic - state.visual.pausedTotalMs)
+    );
+  }
   form.append("elapsed_ms", String(elapsedMs));
 
   const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/frames`, {
@@ -904,6 +1038,14 @@ async function grabManualFrame() {
   }
 }
 
+function formatMsClock(ms) {
+  const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  return [hrs, mins, secs].map((v) => String(v).padStart(2, "0")).join(":");
+}
+
 function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete = null } = {}) {
   containerEl.innerHTML = "";
   for (const frame of frames) {
@@ -918,7 +1060,11 @@ function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete =
     meta.className = "frame-card-meta";
     const ts = document.createElement("span");
     ts.className = "mono";
-    ts.textContent = frame.elapsed_clock || frame.wall_time || "";
+    const frameElapsed = frame.elapsed_clock || formatMsClock(frame.timestamp_ms);
+    ts.textContent = frameElapsed || frame.wall_time || "";
+    if (frameElapsed && frame.wall_time) {
+      ts.title = `Elapsed ${frameElapsed} · Clock ${frame.wall_time}`;
+    }
     const tag = document.createElement("span");
     tag.className = `frame-trigger-tag${frame.trigger === "manual" ? " manual" : ""}`;
     tag.textContent = frame.trigger;
@@ -930,7 +1076,8 @@ function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete =
 
     card.addEventListener("click", () => {
       $("lightbox-img").src = frame.url;
-      $("lightbox-caption").textContent = `${frame.elapsed_clock || ""} · ${frame.trigger} · ${frame.target_label || ""}`;
+      const clockNote = frame.wall_time ? ` (${frame.wall_time})` : "";
+      $("lightbox-caption").textContent = `${frameElapsed || ""}${clockNote} · ${frame.trigger} · ${frame.target_label || ""}`;
       $("frame-lightbox").hidden = false;
     });
 
@@ -1008,7 +1155,19 @@ function renderTranscript() {
 
     const ts = document.createElement("div");
     ts.className = "segment-ts";
-    ts.textContent = seg.wall_time || seg.elapsed_clock || "";
+    const segElapsed = seg.elapsed_clock || (seg.start_ms != null ? formatMsClock(seg.start_ms) : "");
+    if (seg.wall_time && segElapsed) {
+      const wall = document.createElement("div");
+      wall.textContent = seg.wall_time;
+      const elapsed = document.createElement("div");
+      elapsed.className = "segment-ts-sub";
+      elapsed.textContent = segElapsed;
+      ts.appendChild(wall);
+      ts.appendChild(elapsed);
+      ts.title = `Clock ${seg.wall_time} · Elapsed ${segElapsed}`;
+    } else {
+      ts.textContent = seg.wall_time || segElapsed || "";
+    }
 
     const body = document.createElement("div");
     body.className = "segment-text";
@@ -1271,29 +1430,30 @@ function bindEvents() {
   // Sessions selector
   $("session-select").addEventListener("change", async (e) => {
     const val = e.target.value;
-    state.viewingSessionId = val;
     if (val === "__live__") {
+      state.viewingSessionId = "__live__";
       if (state.live.session) {
-        const res = await fetch(`/api/sessions/${encodeURIComponent(state.live.session.session_id)}`);
-        const data = await res.json();
-        state.segments = data.segments || [];
-        state.visual.frames = data.frames || [];
+        await loadSessionData(state.live.session.session_id, { intoLiveView: true });
       } else {
         state.segments = [];
         state.visual.frames = [];
+        renderTranscript();
+        renderLiveVisualStrip();
       }
-      renderTranscript();
-      renderLiveVisualStrip();
       return;
     }
-    const res = await fetch(`/api/sessions/${encodeURIComponent(val)}`);
-    if (res.ok) {
-      const data = await res.json();
-      state.segments = data.segments || [];
-      state.visual.frames = data.frames || [];
-      renderTranscript();
-      renderLiveVisualStrip();
+
+    const isLiveElsewhere = (state.live.activeSessions || []).some((s) => s.session_id === val);
+    if (isLiveElsewhere && state.live.state === "idle" && state.ws?.readyState === WebSocket.OPEN) {
+      state.viewingSessionId = "__live__";
+      $("session-select").value = "__live__";
+      state.ws.send(JSON.stringify({ action: "subscribe", session_id: val }));
+      await loadSessionData(val, { intoLiveView: true });
+      return;
     }
+
+    state.viewingSessionId = val;
+    await loadSessionData(val, { intoLiveView: false });
   });
 
   // Model unload

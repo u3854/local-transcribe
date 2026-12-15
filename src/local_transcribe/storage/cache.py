@@ -10,7 +10,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime
 from io import BytesIO
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Iterable, Literal
 
 from local_transcribe.config import Settings
 from local_transcribe.visual.frames import (
@@ -330,24 +330,30 @@ class CacheManager:
         scope: ClearScope = "uploads_and_jobs",
         *,
         exclude_session_id: str | None = None,
+        exclude_session_ids: Iterable[str] | None = None,
         exclude_job_id: str | None = None,
     ) -> dict[str, Any]:
         """Remove cached files safely within the requested scope."""
         removed_bytes = 0
         removed_items = 0
 
-        targets: list[tuple[Path, str | None]] = []
-        if scope in ("uploads_and_jobs", "all"):
-            targets.append((self.settings.uploads_dir, None))
-            targets.append((self.settings.jobs_dir, exclude_job_id))
-        if scope in ("sessions", "all"):
-            targets.append((self.settings.sessions_dir, exclude_session_id))
+        excluded_sessions: set[str] = set(exclude_session_ids or ())
+        if exclude_session_id:
+            excluded_sessions.add(exclude_session_id)
+        excluded_jobs: set[str] = {exclude_job_id} if exclude_job_id else set()
 
-        for directory, exclude_name in targets:
+        targets: list[tuple[Path, set[str]]] = []
+        if scope in ("uploads_and_jobs", "all"):
+            targets.append((self.settings.uploads_dir, set()))
+            targets.append((self.settings.jobs_dir, excluded_jobs))
+        if scope in ("sessions", "all"):
+            targets.append((self.settings.sessions_dir, excluded_sessions))
+
+        for directory, exclude_names in targets:
             if not directory.exists():
                 continue
             for item in list(directory.iterdir()):
-                if exclude_name and item.name == exclude_name:
+                if item.name in exclude_names:
                     continue
                 size = _dir_size(item) if item.is_dir() else item.stat().st_size
                 if item.is_dir():
