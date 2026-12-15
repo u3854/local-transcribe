@@ -120,7 +120,42 @@
 
           <div class="section">
             <div class="row-between">
-              <label class="section-label">4. Live Level &amp; VAD Tuning</label>
+              <label class="section-label">4. Visual Cues (Optional)</label>
+              <span id="visual-status-badge" class="speech-badge">Off</span>
+            </div>
+
+            <div id="server-visual-target-box" class="field" hidden>
+              <label for="visual-target-select">Mac Window / Display Target</label>
+              <div class="row-gap">
+                <select id="visual-target-select"></select>
+                <button id="refresh-targets-btn" class="btn btn-ghost btn-sm" type="button">Refresh</button>
+              </div>
+              <p id="visual-target-note" class="muted small"></p>
+            </div>
+
+            <div class="field">
+              <label for="visual-mode-select">Auto-Capture Strategy</label>
+              <select id="visual-mode-select">
+                <option value="change">Change Detection (skips identical frames)</option>
+                <option value="interval">Fixed Interval + Dedupe</option>
+              </select>
+            </div>
+
+            <div class="transport-row field">
+              <button id="visual-record-btn" class="btn btn-secondary" type="button">
+                <span id="visual-record-label">Record Visual Cues</span>
+                <kbd id="kbd-visual-toggle" class="kbd"></kbd>
+              </button>
+              <button id="grab-frame-btn" class="btn btn-secondary" type="button" disabled>
+                <span>Grab Screen</span>
+                <kbd id="kbd-grab-frame" class="kbd"></kbd>
+              </button>
+            </div>
+          </div>
+
+          <div class="section">
+            <div class="row-between">
+              <label class="section-label">5. Live Level &amp; VAD Tuning</label>
               <span id="speech-indicator" class="speech-badge">Silent</span>
             </div>
 
@@ -187,10 +222,21 @@
               </button>
               <div class="export-group">
                 <button class="btn btn-ghost btn-sm export-btn" data-fmt="txt" type="button">.txt</button>
-                <button class="btn btn-ghost btn-sm export-btn" data-fmt="md" type="button">.md</button>
+                <button class="btn btn-ghost btn-sm export-btn" data-fmt="md" type="button" title="Export Markdown (auto-bundles .zip with images when visual cues exist)">.md</button>
                 <button class="btn btn-ghost btn-sm export-btn" data-fmt="srt" type="button">.srt</button>
               </div>
             </div>
+          </div>
+
+          <div id="visual-strip-section" class="visual-strip-section" hidden>
+            <div class="row-between visual-strip-header">
+              <span class="small"><strong>Visual Cues</strong> (<span id="visual-frame-count">0</span>)</span>
+              <div class="row-gap">
+                <button id="dedupe-frames-btn" class="btn btn-ghost btn-sm" type="button" title="Remove near-identical auto frames">Dedupe</button>
+                <button id="toggle-visual-strip-btn" class="btn btn-ghost btn-sm" type="button">Hide</button>
+              </div>
+            </div>
+            <div id="visual-strip" class="visual-strip"></div>
           </div>
 
           <div id="transcript-empty" class="empty-state">
@@ -207,7 +253,12 @@
       <div class="srt-grid">
         <section class="card srt-input-card">
           <h3>Generate Subtitles (.srt) from Video or Audio</h3>
-          <p class="muted small">Upload a video from this browser or specify a file already on the Mac server. Uploads &amp; extracted audio are stored in <code>./.cache/</code>.</p>
+          <p class="muted small">Upload a video from this browser or specify a file already on the Mac server. Uploads, extracted audio &amp; keyframes are stored in <code>./.cache/</code>.</p>
+
+          <label class="checkbox-label field">
+            <input id="srt-extract-frames" type="checkbox" checked />
+            <span>Extract visual keyframes (<code>ffmpeg</code> scene detection)</span>
+          </label>
 
           <div class="section">
             <label class="section-label">Option A: Upload from Browser</label>
@@ -251,9 +302,26 @@
             </div>
           </div>
           <textarea id="srt-output-text" class="srt-textarea" readonly placeholder="Generated .srt subtitles will appear here..."></textarea>
+          <div id="srt-frames-section" class="visual-strip-section srt-frames-section" hidden>
+            <div class="row-between visual-strip-header">
+              <span class="small"><strong>Extracted Keyframes</strong> (<span id="srt-frame-count">0</span>)</span>
+            </div>
+            <div id="srt-frames-strip" class="visual-strip"></div>
+          </div>
         </section>
       </div>
     </main>
+  </div>
+
+  <div id="frame-lightbox" class="lightbox" hidden>
+    <div class="lightbox-backdrop" id="lightbox-backdrop"></div>
+    <div class="lightbox-dialog card">
+      <div class="row-between lightbox-head">
+        <span id="lightbox-caption" class="small mono"></span>
+        <button id="lightbox-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+      </div>
+      <img id="lightbox-img" alt="Captured visual cue" />
+    </div>
   </div>
 
   <div id="toast-container" class="toast-container"></div>

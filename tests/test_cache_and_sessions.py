@@ -1,6 +1,10 @@
 """Tests for unified CacheManager, session persistence, and exports."""
 
+from io import BytesIO
 from pathlib import Path
+import zipfile
+
+from PIL import Image
 
 from local_transcribe.config import load_settings
 from local_transcribe.storage.cache import CacheManager, TranscriptSegment
@@ -49,6 +53,39 @@ def test_session_export_timestamps_and_cache_clear(tmp_path: Path, monkeypatch) 
     srt = cache.export_session(sid1, fmt="srt")
     assert "00:00:00,000 --> 00:00:01,400" in srt
     assert "00:00:02,000 --> 00:00:03,500" in srt
+
+    # Markdown without frames returns plain markdown
+    md_plain = cache.export_session(sid1, fmt="md")
+    assert md_plain.startswith("# Transcript")
+    assert "![" not in md_plain
+
+    # Add a visual frame at 1000 ms (between segment 1 @ 0ms and segment 2 @ 2000ms)
+    img = Image.new("RGB", (120, 80), color=(30, 90, 180))
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    frame_rec, _ = cache.save_session_frame(
+        sid1,
+        buf.getvalue(),
+        index=1,
+        timestamp_ms=1000,
+        capture_mode="server",
+        trigger="manual",
+        target_label="Zoom",
+    )
+
+    md_with_frame = cache.export_session(sid1, fmt="md")
+    pos_s1 = md_with_frame.index("Hello world.")
+    pos_img = md_with_frame.index(f"(frames/{frame_rec.filename})")
+    pos_s2 = md_with_frame.index("Testing export.")
+    assert pos_s1 < pos_img < pos_s2
+
+    zip_bytes = cache.export_session_zip(sid1, include_timestamps=False)
+    with zipfile.ZipFile(BytesIO(zip_bytes), "r") as zf:
+        names = set(zf.namelist())
+        assert "transcript.md" in names
+        assert "frames/frames.jsonl" in names
+        assert f"frames/{frame_rec.filename}" in names
+        assert f"frames/{frame_rec.filename}" in zf.read("transcript.md").decode("utf-8")
 
     # Add dummy upload & job files
     (settings.uploads_dir / "sample.mp4").write_bytes(b"123456")

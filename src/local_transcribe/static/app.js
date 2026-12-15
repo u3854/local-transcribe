@@ -17,11 +17,31 @@ const state = {
     pause_resume: "Alt+P",
     copy_transcript: "Alt+C",
     clear_view: "Alt+X",
+    grab_frame: "Alt+G",
+    toggle_visual: "Alt+V",
   },
   clientAudio: {
     ctx: null,
     workletNode: null,
     streams: [],
+  },
+  clientVideo: {
+    displayStream: null,
+    ownsStream: false,
+    videoEl: null,
+    canvas: null,
+    timer: null,
+    prevSample: null,
+  },
+  visual: {
+    recording: false,
+    mode: "change",
+    target: { target_type: "display", target_id: 0, label: "Primary Display" },
+    targets: [],
+    targetsLoaded: false,
+    frames: [],
+    stripCollapsed: false,
+    sessionStartMonotonic: 0,
   },
   srt: {
     selectedFile: null,
@@ -88,6 +108,8 @@ function renderShortcutHints() {
   $("kbd-pause-resume").textContent = state.shortcuts.pause_resume;
   $("kbd-copy").textContent = state.shortcuts.copy_transcript;
   $("kbd-clear").textContent = state.shortcuts.clear_view;
+  $("kbd-grab-frame").textContent = state.shortcuts.grab_frame || "Alt+G";
+  $("kbd-visual-toggle").textContent = state.shortcuts.toggle_visual || "Alt+V";
 }
 
 /* --- Init & Config --- */
@@ -113,6 +135,11 @@ async function loadConfig() {
     $("include-timestamps").checked = Boolean(cfg.include_timestamps_default);
     if (cfg.vad) {
       applyVadValuesToInputs(cfg.vad);
+    }
+    if (cfg.visual) {
+      state.visual.mode = cfg.visual.mode_default || "change";
+      $("visual-mode-select").value = state.visual.mode;
+      $("srt-extract-frames").checked = Boolean(cfg.visual.srt_extract_frames_default ?? true);
     }
   } catch (err) {
     showToast(`Failed to load config: ${err.message}`, true);
@@ -223,6 +250,70 @@ async function refreshDevices() {
   }
 }
 
+async function refreshVisualTargets() {
+  try {
+    const res = await fetch("/api/visual/targets");
+    const data = await res.json();
+    const sel = $("visual-target-select");
+    const note = $("visual-target-note");
+    const prevVal = sel.value;
+    sel.innerHTML = "";
+
+    const targets = data.targets || [];
+    state.visual.targets = targets;
+
+    if (data.error) {
+      note.textContent = data.error;
+    } else if (targets.length === 0) {
+      note.textContent = "No macOS windows detected (check Screen Recording permission).";
+    } else {
+      const meetingCount = targets.filter((t) => t.is_meeting_app).length;
+      note.textContent = meetingCount > 0
+        ? `Detected ${meetingCount} meeting/browser window(s).`
+        : "Showing active macOS displays & windows.";
+    }
+
+    if (targets.length === 0) {
+      const fallbackOpt = document.createElement("option");
+      fallbackOpt.value = "display:0";
+      fallbackOpt.textContent = "Primary Display";
+      sel.appendChild(fallbackOpt);
+    } else {
+      for (const t of targets) {
+        const opt = document.createElement("option");
+        opt.value = `${t.target_type}:${t.target_id}`;
+        const prefix = t.is_meeting_app ? "[Meeting] " : t.target_type === "display" ? "[Display] " : "";
+        opt.textContent = `${prefix}${t.label}`;
+        sel.appendChild(opt);
+      }
+    }
+
+    if (prevVal && [...sel.options].some((o) => o.value === prevVal)) {
+      sel.value = prevVal;
+    } else if (targets.length > 0) {
+      // Auto-select first meeting app window if available, else first display
+      const preferred = targets.find((t) => t.is_meeting_app) || targets.find((t) => t.target_type === "display") || targets[0];
+      sel.value = `${preferred.target_type}:${preferred.target_id}`;
+    }
+    syncSelectedVisualTarget();
+  } catch {
+    // Ignore target refresh failures
+  }
+}
+
+function syncSelectedVisualTarget() {
+  const sel = $("visual-target-select");
+  const val = sel.value || "display:0";
+  const [ttype, rawId] = val.split(":");
+  const tid = parseInt(rawId || "0", 10) || 0;
+  const found = state.visual.targets.find((t) => t.target_type === ttype && t.target_id === tid);
+  state.visual.target = {
+    target_type: ttype === "window" ? "window" : "display",
+    target_id: tid,
+    label: found ? found.label : (sel.options[sel.selectedIndex]?.textContent || "Primary Display"),
+  };
+}
+
 async function refreshSessions() {
   try {
     const res = await fetch("/api/sessions");
@@ -261,6 +352,8 @@ function connectWebSocket() {
       handleLiveState(msg);
     } else if (msg.type === "segment") {
       handleNewSegment(msg);
+    } else if (msg.type === "frame") {
+      handleNewFrame(msg);
     } else if (msg.type === "meter") {
       handleMeter(msg);
     } else if (msg.type === "model") {
@@ -288,6 +381,13 @@ function handleLiveState(msg) {
   if (msg.vad) {
     applyVadValuesToInputs(msg.vad);
   }
+  if (msg.visual) {
+    state.visual.recording = Boolean(msg.visual.recording);
+    if (msg.visual.mode) {
+      state.visual.mode = msg.visual.mode;
+      $("visual-mode-select").value = msg.visual.mode;
+    }
+  }
 
   const pill = $("active-capture-pill");
   const pillText = $("active-capture-label");
@@ -300,11 +400,16 @@ function handleLiveState(msg) {
     $("start-stop-label").textContent = "Start";
     $("pause-resume-btn").disabled = true;
     $("pause-resume-label").textContent = "Pause";
+    stopClientVisualLoop();
     stopClientAudioCapture();
+    state.visual.sessionStartMonotonic = 0;
     handleMeter({ rms: 0, is_speech: false });
     refreshStatus();
     refreshSessions();
   } else {
+    if (!state.visual.sessionStartMonotonic) {
+      state.visual.sessionStartMonotonic = performance.now();
+    }
     const isClient = msg.capture_mode === "client";
     pill.classList.add(isClient ? "capture-client" : "capture-server");
     if (msg.state === "paused") {
@@ -319,6 +424,12 @@ function handleLiveState(msg) {
     $("start-stop-label").textContent = "Stop";
     $("pause-resume-btn").disabled = false;
     $("pause-resume-label").textContent = msg.state === "paused" ? "Resume" : "Pause";
+
+    if (isClient && state.visual.recording) {
+      startClientVisualLoop();
+    } else if (isClient && !state.visual.recording) {
+      stopClientVisualLoop();
+    }
   }
 
   updateCaptureModeUI();
@@ -328,6 +439,14 @@ function handleNewSegment(msg) {
   if (state.viewingSessionId !== "__live__") return;
   state.segments.push(msg.segment);
   renderTranscript();
+}
+
+function handleNewFrame(msg) {
+  if (state.viewingSessionId !== "__live__") return;
+  if (msg.frame) {
+    state.visual.frames.push(msg.frame);
+    renderLiveVisualStrip();
+  }
 }
 
 function handleMeter(msg) {
@@ -340,12 +459,19 @@ function handleMeter(msg) {
 
 function updateCaptureModeUI() {
   const mode = selectedMode();
+  const source = selectedSource();
   const isIdle = state.live.state === "idle";
   const insecureBrowser = mode === "client" && !window.isSecureContext;
 
   $("client-source-hint").hidden = mode !== "client";
-  $("server-device-box").hidden = mode !== "server";
+  $("server-device-box").hidden = !(mode === "server" && (source === "mic" || source === "both"));
+  $("server-visual-target-box").hidden = mode !== "server";
   $("insecure-context-banner").hidden = !insecureBrowser;
+
+  if (mode === "server" && !state.visual.targetsLoaded) {
+    state.visual.targetsLoaded = true;
+    refreshVisualTargets();
+  }
 
   document.querySelectorAll('input[name="capture-mode"], input[name="audio-source"]').forEach((el) => {
     el.disabled = !isIdle;
@@ -353,6 +479,27 @@ function updateCaptureModeUI() {
   $("server-device-select").disabled = !isIdle;
 
   $("start-stop-btn").disabled = isIdle && insecureBrowser;
+  updateVisualControlsUI();
+}
+
+function updateVisualControlsUI() {
+  const isIdle = state.live.state === "idle";
+  const recBtn = $("visual-record-btn");
+  const recLabel = $("visual-record-label");
+  const badge = $("visual-status-badge");
+  const grabBtn = $("grab-frame-btn");
+
+  grabBtn.disabled = isIdle;
+  recBtn.classList.toggle("btn-visual-active", state.visual.recording);
+  badge.classList.toggle("active", state.visual.recording);
+
+  if (state.visual.recording) {
+    recLabel.textContent = isIdle ? "Visual Rec: ARMED" : "Stop Visual Cues";
+    badge.textContent = isIdle ? "Armed" : `Recording (${state.visual.mode})`;
+  } else {
+    recLabel.textContent = "Record Visual Cues";
+    badge.textContent = "Off";
+  }
 }
 
 /* --- Start / Pause / Stop --- */
@@ -391,8 +538,12 @@ async function toggleStartStop() {
     $("session-select").value = "__live__";
   }
   state.segments = [];
+  state.visual.frames = [];
+  state.visual.sessionStartMonotonic = performance.now();
   renderTranscript();
+  renderLiveVisualStrip();
 
+  syncSelectedVisualTarget();
   state.ws.send(
     JSON.stringify({
       action: "start",
@@ -400,6 +551,11 @@ async function toggleStartStop() {
       source,
       device_id: $("server-device-select").value || null,
       vad,
+      visual: {
+        recording: state.visual.recording,
+        mode: state.visual.mode,
+        target: state.visual.target,
+      },
       client_label: navigator.platform || "Browser",
     })
   );
@@ -440,11 +596,14 @@ async function startClientAudioCapture(source) {
         systemAudio: "include",
       },
     });
-    // Drop video track immediately; only audio is needed
-    displayStream.getVideoTracks().forEach((t) => t.stop());
     if (displayStream.getAudioTracks().length === 0) {
+      displayStream.getTracks().forEach((t) => t.stop());
       streams.forEach((s) => s.getTracks().forEach((t) => t.stop()));
       throw new Error("No audio track shared. Check 'Also share system audio'.");
+    }
+    // Keep displayStream's video track alive for zero-prompt screen grabs / visual cues
+    if (displayStream.getVideoTracks().length > 0) {
+      attachClientDisplayStream(displayStream, false);
     }
     streams.push(displayStream);
   }
@@ -489,6 +648,22 @@ async function startClientAudioCapture(source) {
 }
 
 function stopClientAudioCapture() {
+  stopClientVisualLoop();
+  if (state.clientVideo.displayStream && state.clientVideo.ownsStream) {
+    state.clientVideo.displayStream.getTracks().forEach((t) => t.stop());
+  }
+  if (state.clientVideo.videoEl) {
+    state.clientVideo.videoEl.srcObject = null;
+  }
+  state.clientVideo = {
+    displayStream: null,
+    ownsStream: false,
+    videoEl: null,
+    canvas: null,
+    timer: null,
+    prevSample: null,
+  };
+
   const { ctx, workletNode, streams } = state.clientAudio;
   if (workletNode) {
     try { workletNode.disconnect(); } catch {}
@@ -500,6 +675,318 @@ function stopClientAudioCapture() {
     s.getTracks().forEach((t) => t.stop());
   }
   state.clientAudio = { ctx: null, workletNode: null, streams: [] };
+}
+
+/* --- Visual Cues Capture, Strip & Lightbox --- */
+function attachClientDisplayStream(stream, ownsStream) {
+  const videoEl = document.createElement("video");
+  videoEl.muted = true;
+  videoEl.playsInline = true;
+  videoEl.autoplay = true;
+  videoEl.srcObject = stream;
+  videoEl.play().catch(() => {});
+
+  state.clientVideo.displayStream = stream;
+  state.clientVideo.ownsStream = ownsStream;
+  state.clientVideo.videoEl = videoEl;
+  state.clientVideo.prevSample = null;
+
+  const vtrack = stream.getVideoTracks()[0];
+  if (vtrack) {
+    vtrack.onended = () => {
+      stopClientVisualLoop();
+      state.clientVideo.displayStream = null;
+      state.clientVideo.videoEl = null;
+      if (state.visual.recording && state.live.capture_mode === "client") {
+        state.visual.recording = false;
+        sendVisualConfigUpdate();
+        updateVisualControlsUI();
+        showToast("Shared screen video track ended.");
+      }
+    };
+  }
+}
+
+async function ensureClientDisplayTrack() {
+  const existing = state.clientVideo.displayStream;
+  if (existing && existing.getVideoTracks().some((t) => t.readyState === "live")) {
+    return existing;
+  }
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: true,
+    audio: false,
+  });
+  attachClientDisplayStream(stream, true);
+  // Wait briefly for video dimensions to populate
+  const v = state.clientVideo.videoEl;
+  if (v && v.readyState < 2) {
+    await new Promise((resolve) => {
+      const done = () => resolve();
+      v.addEventListener("loadeddata", done, { once: true });
+      setTimeout(done, 800);
+    });
+  }
+  return stream;
+}
+
+async function captureAndUploadClientFrame(trigger) {
+  const sid = state.live.session?.session_id;
+  if (!sid) return;
+  const v = state.clientVideo.videoEl;
+  if (!v || !v.videoWidth || !v.videoHeight) return;
+
+  const maxW = state.config?.visual?.max_width || 1280;
+  const scale = v.videoWidth > maxW ? maxW / v.videoWidth : 1;
+  const targetW = Math.max(2, Math.round(v.videoWidth * scale));
+  const targetH = Math.max(2, Math.round(v.videoHeight * scale));
+
+  if (!state.clientVideo.canvas) {
+    state.clientVideo.canvas = document.createElement("canvas");
+  }
+  const canvas = state.clientVideo.canvas;
+  canvas.width = targetW;
+  canvas.height = targetH;
+  const ctx = canvas.getContext("2d");
+  ctx.drawImage(v, 0, 0, targetW, targetH);
+
+  // Fast client-side pre-filter for auto change mode so static slides skip network upload
+  if (trigger === "change") {
+    const sample = sampleCanvasLuma(canvas);
+    const prev = state.clientVideo.prevSample;
+    if (prev && sampleDiffRatio(prev, sample) < (state.config?.visual?.change_threshold || 0.05) * 0.6) {
+      return;
+    }
+    state.clientVideo.prevSample = sample;
+  }
+
+  const quality = (state.config?.visual?.jpeg_quality || 82) / 100;
+  const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+  if (!blob) return;
+
+  const form = new FormData();
+  form.append("file", blob, "frame.jpg");
+  form.append("trigger", trigger);
+  form.append("target_label", "Browser Screen Share");
+  const elapsedMs = state.visual.sessionStartMonotonic
+    ? Math.round(performance.now() - state.visual.sessionStartMonotonic)
+    : 0;
+  form.append("elapsed_ms", String(elapsedMs));
+
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/frames`, {
+    method: "POST",
+    body: form,
+  });
+  const data = await res.json();
+  if (res.ok && data.saved && trigger === "manual") {
+    state.clientVideo.prevSample = sampleCanvasLuma(canvas);
+  }
+  return data;
+}
+
+function sampleCanvasLuma(sourceCanvas) {
+  const c = document.createElement("canvas");
+  c.width = 64;
+  c.height = 36;
+  const cx = c.getContext("2d");
+  cx.drawImage(sourceCanvas, 0, 0, 64, 36);
+  const data = cx.getImageData(0, 0, 64, 36).data;
+  const out = new Uint8Array(64 * 36);
+  for (let i = 0, p = 0; i < data.length; i += 4, p++) {
+    out[p] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+  }
+  return out;
+}
+
+function sampleDiffRatio(a, b) {
+  let changed = 0;
+  for (let i = 0; i < a.length; i++) {
+    if (Math.abs(a[i] - b[i]) > 14) changed++;
+  }
+  return changed / a.length;
+}
+
+function startClientVisualLoop() {
+  stopClientVisualLoop();
+  const pollMs =
+    state.visual.mode === "interval"
+      ? (state.config?.visual?.fixed_interval_sec || 15) * 1000
+      : (state.config?.visual?.poll_interval_sec || 2.5) * 1000;
+
+  const tick = async () => {
+    if (state.live.state !== "recording" || !state.visual.recording || state.live.capture_mode !== "client") {
+      return;
+    }
+    try {
+      await captureAndUploadClientFrame(state.visual.mode);
+    } catch {
+      // Ignore transient capture error
+    }
+  };
+  tick();
+  state.clientVideo.timer = setInterval(tick, Math.max(600, pollMs));
+}
+
+function stopClientVisualLoop() {
+  if (state.clientVideo.timer) {
+    clearInterval(state.clientVideo.timer);
+    state.clientVideo.timer = null;
+  }
+}
+
+function sendVisualConfigUpdate() {
+  syncSelectedVisualTarget();
+  if (state.ws && state.ws.readyState === WebSocket.OPEN) {
+    state.ws.send(
+      JSON.stringify({
+        action: "visual_config",
+        visual: {
+          recording: state.visual.recording,
+          mode: state.visual.mode,
+          target: state.visual.target,
+        },
+      })
+    );
+  }
+}
+
+async function toggleVisualRecording() {
+  const next = !state.visual.recording;
+  const mode = state.live.state === "idle" ? selectedMode() : state.live.capture_mode;
+
+  if (next && mode === "client" && state.live.state !== "idle") {
+    try {
+      await ensureClientDisplayTrack();
+    } catch (err) {
+      showToast(`Screen capture cancelled: ${err.message}`, true);
+      return;
+    }
+  }
+
+  state.visual.recording = next;
+  sendVisualConfigUpdate();
+  updateVisualControlsUI();
+
+  if (mode === "client" && state.live.state !== "idle") {
+    if (next) startClientVisualLoop();
+    else stopClientVisualLoop();
+  }
+  showToast(
+    next
+      ? state.live.state === "idle"
+        ? "Visual cues armed — will record on Start"
+        : "Visual cue recording started"
+      : "Visual cue recording stopped"
+  );
+}
+
+async function grabManualFrame() {
+  if (state.live.state === "idle") {
+    showToast("Start a live session first to grab a screen frame.", true);
+    return;
+  }
+  try {
+    if (state.live.capture_mode === "server") {
+      syncSelectedVisualTarget();
+      sendVisualConfigUpdate();
+      const res = await fetch("/api/live/visual/grab", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Grab failed");
+      showToast(`Grabbed frame from ${data.frame?.target_label || "Mac"}`);
+    } else {
+      await ensureClientDisplayTrack();
+      const data = await captureAndUploadClientFrame("manual");
+      if (data?.saved) {
+        showToast("Grabbed frame from browser screen");
+      }
+    }
+  } catch (err) {
+    showToast(`Grab failed: ${err.message}`, true);
+  }
+}
+
+function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete = null } = {}) {
+  containerEl.innerHTML = "";
+  for (const frame of frames) {
+    const card = document.createElement("div");
+    card.className = "frame-card";
+    const img = document.createElement("img");
+    img.src = frame.url;
+    img.loading = "lazy";
+    img.alt = frame.target_label || "Visual cue";
+
+    const meta = document.createElement("div");
+    meta.className = "frame-card-meta";
+    const ts = document.createElement("span");
+    ts.className = "mono";
+    ts.textContent = frame.elapsed_clock || frame.wall_time || "";
+    const tag = document.createElement("span");
+    tag.className = `frame-trigger-tag${frame.trigger === "manual" ? " manual" : ""}`;
+    tag.textContent = frame.trigger;
+
+    meta.appendChild(ts);
+    meta.appendChild(tag);
+    card.appendChild(img);
+    card.appendChild(meta);
+
+    card.addEventListener("click", () => {
+      $("lightbox-img").src = frame.url;
+      $("lightbox-caption").textContent = `${frame.elapsed_clock || ""} · ${frame.trigger} · ${frame.target_label || ""}`;
+      $("frame-lightbox").hidden = false;
+    });
+
+    if (allowDelete && onDelete) {
+      const del = document.createElement("button");
+      del.className = "frame-del-btn";
+      del.type = "button";
+      del.title = "Delete frame";
+      del.textContent = "×";
+      del.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        onDelete(frame);
+      });
+      card.appendChild(del);
+    }
+
+    containerEl.appendChild(card);
+  }
+  containerEl.scrollLeft = containerEl.scrollWidth;
+}
+
+function renderLiveVisualStrip() {
+  const frames = state.visual.frames || [];
+  const section = $("visual-strip-section");
+  const strip = $("visual-strip");
+  $("visual-frame-count").textContent = String(frames.length);
+
+  if (frames.length === 0 && !state.visual.recording) {
+    section.hidden = true;
+    strip.innerHTML = "";
+    return;
+  }
+
+  section.hidden = false;
+  strip.hidden = state.visual.stripCollapsed;
+  $("toggle-visual-strip-btn").textContent = state.visual.stripCollapsed ? "Show" : "Hide";
+
+  const activeSid =
+    state.viewingSessionId !== "__live__"
+      ? state.viewingSessionId
+      : state.live.session?.session_id;
+
+  renderFrameStrip(strip, frames, {
+    allowDelete: Boolean(activeSid),
+    onDelete: async (frame) => {
+      if (!activeSid) return;
+      const res = await fetch(
+        `/api/sessions/${encodeURIComponent(activeSid)}/frames/${encodeURIComponent(frame.filename)}`,
+        { method: "DELETE" }
+      );
+      if (res.ok) {
+        state.visual.frames = state.visual.frames.filter((f) => f.filename !== frame.filename);
+        renderLiveVisualStrip();
+      }
+    },
+  });
 }
 
 /* --- Transcript Rendering, Copy, Clear & Export --- */
@@ -606,7 +1093,9 @@ async function startUploadSrt() {
   if (!file) return;
   const form = new FormData();
   form.append("file", file);
+  form.append("extract_frames", String($("srt-extract-frames").checked));
   $("upload-srt-btn").disabled = true;
+  $("srt-frames-section").hidden = true;
   $("srt-progress-box").hidden = false;
   $("srt-status-text").textContent = "Uploading to ./.cache/uploads/...";
   $("srt-progress-pct").textContent = "0%";
@@ -629,13 +1118,15 @@ async function startLocalSrt() {
     showToast("Enter a server file path first.", true);
     return;
   }
+  const extract_frames = $("srt-extract-frames").checked;
+  $("srt-frames-section").hidden = true;
   $("srt-progress-box").hidden = false;
   $("srt-status-text").textContent = "Starting local SRT job...";
   try {
     const res = await fetch("/api/srt/local", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ path }),
+      body: JSON.stringify({ path, extract_frames }),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Failed to start SRT job");
@@ -666,6 +1157,16 @@ function pollSrtJob(jobId) {
         $("copy-srt-btn").disabled = !job.srt_text;
         $("download-srt-btn").disabled = !job.has_output;
         $("upload-srt-btn").disabled = !state.srt.selectedFile;
+        if (job.frame_count > 0) {
+          const fres = await fetch(`/api/srt/jobs/${encodeURIComponent(jobId)}/frames`);
+          if (fres.ok) {
+            const fdata = await fres.json();
+            const frames = fdata.frames || [];
+            $("srt-frame-count").textContent = String(frames.length);
+            $("srt-frames-section").hidden = frames.length === 0;
+            renderFrameStrip($("srt-frames-strip"), frames);
+          }
+        }
         refreshStatus();
         showToast("SRT generation complete!");
       } else if (job.status === "error") {
@@ -695,11 +1196,49 @@ function bindEvents() {
   });
 
   // Mode / source changes
-  document.querySelectorAll('input[name="capture-mode"]').forEach((el) => {
+  document.querySelectorAll('input[name="capture-mode"], input[name="audio-source"]').forEach((el) => {
     el.addEventListener("change", updateCaptureModeUI);
   });
 
   $("refresh-devices-btn").addEventListener("click", refreshDevices);
+  $("refresh-targets-btn").addEventListener("click", refreshVisualTargets);
+  $("visual-target-select").addEventListener("change", () => {
+    syncSelectedVisualTarget();
+    if (state.live.state !== "idle") sendVisualConfigUpdate();
+  });
+  $("visual-mode-select").addEventListener("change", () => {
+    state.visual.mode = $("visual-mode-select").value;
+    if (state.live.state !== "idle") {
+      sendVisualConfigUpdate();
+      if (state.live.capture_mode === "client" && state.visual.recording) {
+        startClientVisualLoop();
+      }
+    }
+    updateVisualControlsUI();
+  });
+  $("visual-record-btn").addEventListener("click", toggleVisualRecording);
+  $("grab-frame-btn").addEventListener("click", grabManualFrame);
+  $("toggle-visual-strip-btn").addEventListener("click", () => {
+    state.visual.stripCollapsed = !state.visual.stripCollapsed;
+    renderLiveVisualStrip();
+  });
+  $("dedupe-frames-btn").addEventListener("click", async () => {
+    const sid =
+      state.viewingSessionId !== "__live__"
+        ? state.viewingSessionId
+        : state.live.session?.session_id;
+    if (!sid) return;
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}/frames/dedupe`, { method: "POST" });
+    if (res.ok) {
+      const data = await res.json();
+      state.visual.frames = data.frames || [];
+      renderLiveVisualStrip();
+      showToast(`Removed ${data.removed} duplicate frame(s)`);
+    }
+  });
+  $("lightbox-close-btn").addEventListener("click", () => { $("frame-lightbox").hidden = true; });
+  $("lightbox-backdrop").addEventListener("click", () => { $("frame-lightbox").hidden = true; });
+
   $("start-stop-btn").addEventListener("click", toggleStartStop);
   $("pause-resume-btn").addEventListener("click", togglePauseResume);
   $("copy-btn").addEventListener("click", copyTranscript);
@@ -738,17 +1277,22 @@ function bindEvents() {
         const res = await fetch(`/api/sessions/${encodeURIComponent(state.live.session.session_id)}`);
         const data = await res.json();
         state.segments = data.segments || [];
+        state.visual.frames = data.frames || [];
       } else {
         state.segments = [];
+        state.visual.frames = [];
       }
       renderTranscript();
+      renderLiveVisualStrip();
       return;
     }
     const res = await fetch(`/api/sessions/${encodeURIComponent(val)}`);
     if (res.ok) {
       const data = await res.json();
       state.segments = data.segments || [];
+      state.visual.frames = data.frames || [];
       renderTranscript();
+      renderLiveVisualStrip();
     }
   });
 
@@ -788,7 +1332,9 @@ function bindEvents() {
         if (state.viewingSessionId !== "__live__") {
           state.viewingSessionId = "__live__";
           state.segments = [];
+          state.visual.frames = [];
           renderTranscript();
+          renderLiveVisualStrip();
         }
       }
       updateCacheUI(data.stats);
@@ -842,6 +1388,14 @@ function bindEvents() {
     } else if (matchesShortcut(event, state.shortcuts.clear_view)) {
       event.preventDefault();
       clearTranscriptView();
+    } else if (matchesShortcut(event, state.shortcuts.grab_frame)) {
+      event.preventDefault();
+      grabManualFrame();
+    } else if (matchesShortcut(event, state.shortcuts.toggle_visual)) {
+      event.preventDefault();
+      toggleVisualRecording();
+    } else if (event.key === "Escape" && !$("frame-lightbox").hidden) {
+      $("frame-lightbox").hidden = true;
     }
   });
 }

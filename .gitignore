@@ -9,7 +9,8 @@ wheels/
 # Virtual environments
 .venv
 
-# Local runtime cache, env, and generated subtitles
+# Local runtime cache, env, roadmap, and generated subtitles
 .cache/
 .env
+ROADMAP.md
 *.srt

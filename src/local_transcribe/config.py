@@ -11,7 +11,7 @@ import os
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Literal
 
 from dotenv import dotenv_values
 
@@ -59,6 +59,8 @@ class ShortcutConfig:
     pause_resume: str = "Alt+P"
     copy_transcript: str = "Alt+C"
     clear_view: str = "Alt+X"
+    grab_frame: str = "Alt+G"
+    toggle_visual: str = "Alt+V"
 
     def to_dict(self) -> Dict[str, str]:
         return {
@@ -66,6 +68,8 @@ class ShortcutConfig:
             "pause_resume": self.pause_resume,
             "copy_transcript": self.copy_transcript,
             "clear_view": self.clear_view,
+            "grab_frame": self.grab_frame,
+            "toggle_visual": self.toggle_visual,
         }
 
 
@@ -98,6 +102,20 @@ class Settings:
     # UI & Export
     include_timestamps_default: bool = False
     shortcuts: ShortcutConfig = field(default_factory=ShortcutConfig)
+
+    # Visual Cues
+    visual_mode_default: Literal["change", "interval"] = "change"
+    visual_poll_interval_sec: float = 2.5
+    visual_fixed_interval_sec: float = 15.0
+    visual_min_save_gap_sec: float = 2.0
+    visual_change_threshold: float = 0.05
+    visual_dhash_dup_distance: int = 4
+    visual_max_width: int = 1280
+    visual_jpeg_quality: int = 82
+    visual_max_frames_per_session: int = 300
+    srt_extract_frames_default: bool = True
+    video_scene_threshold: float = 0.18
+    video_fallback_interval_sec: float = 20.0
 
     # Video -> SRT
     srt_max_chars_per_line: int = 42
@@ -152,6 +170,17 @@ class Settings:
             },
             "include_timestamps_default": self.include_timestamps_default,
             "shortcuts": self.shortcuts.to_dict(),
+            "visual": {
+                "mode_default": self.visual_mode_default,
+                "poll_interval_sec": self.visual_poll_interval_sec,
+                "fixed_interval_sec": self.visual_fixed_interval_sec,
+                "min_save_gap_sec": self.visual_min_save_gap_sec,
+                "change_threshold": self.visual_change_threshold,
+                "max_width": self.visual_max_width,
+                "jpeg_quality": self.visual_jpeg_quality,
+                "max_frames_per_session": self.visual_max_frames_per_session,
+                "srt_extract_frames_default": self.srt_extract_frames_default,
+            },
             "max_upload_mb": self.max_upload_mb,
         }
 
@@ -181,6 +210,13 @@ def load_settings(project_root: Path | None = None) -> Settings:
         pause_resume=_env_str(env_map, "LOCAL_TRANSCRIBE_SHORTCUT_PAUSE", "Alt+P"),
         copy_transcript=_env_str(env_map, "LOCAL_TRANSCRIBE_SHORTCUT_COPY", "Alt+C"),
         clear_view=_env_str(env_map, "LOCAL_TRANSCRIBE_SHORTCUT_CLEAR", "Alt+X"),
+        grab_frame=_env_str(env_map, "LOCAL_TRANSCRIBE_SHORTCUT_GRAB_FRAME", "Alt+G"),
+        toggle_visual=_env_str(env_map, "LOCAL_TRANSCRIBE_SHORTCUT_VISUAL_TOGGLE", "Alt+V"),
+    )
+
+    raw_visual_mode = _env_str(env_map, "LOCAL_TRANSCRIBE_VISUAL_MODE_DEFAULT", "change").lower()
+    visual_mode_default: Literal["change", "interval"] = (
+        "interval" if raw_visual_mode == "interval" else "change"
     )
 
     settings = Settings(
@@ -203,6 +239,36 @@ def load_settings(project_root: Path | None = None) -> Settings:
             env_map, "LOCAL_TRANSCRIBE_INCLUDE_TIMESTAMPS_DEFAULT", False
         ),
         shortcuts=shortcuts,
+        visual_mode_default=visual_mode_default,
+        visual_poll_interval_sec=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_POLL_INTERVAL_SEC", 2.5
+        ),
+        visual_fixed_interval_sec=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_FIXED_INTERVAL_SEC", 15.0
+        ),
+        visual_min_save_gap_sec=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_MIN_SAVE_GAP_SEC", 2.0
+        ),
+        visual_change_threshold=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_CHANGE_THRESHOLD", 0.05
+        ),
+        visual_dhash_dup_distance=_env_int(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_DHASH_DUP_DISTANCE", 4
+        ),
+        visual_max_width=_env_int(env_map, "LOCAL_TRANSCRIBE_VISUAL_MAX_WIDTH", 1280),
+        visual_jpeg_quality=_env_int(env_map, "LOCAL_TRANSCRIBE_VISUAL_JPEG_QUALITY", 82),
+        visual_max_frames_per_session=_env_int(
+            env_map, "LOCAL_TRANSCRIBE_VISUAL_MAX_FRAMES", 300
+        ),
+        srt_extract_frames_default=_env_bool(
+            env_map, "LOCAL_TRANSCRIBE_SRT_EXTRACT_FRAMES_DEFAULT", True
+        ),
+        video_scene_threshold=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VIDEO_SCENE_THRESHOLD", 0.18
+        ),
+        video_fallback_interval_sec=_env_float(
+            env_map, "LOCAL_TRANSCRIBE_VIDEO_FALLBACK_INTERVAL_SEC", 20.0
+        ),
         srt_max_chars_per_line=_env_int(env_map, "LOCAL_TRANSCRIBE_SRT_MAX_CHARS_PER_LINE", 42),
         srt_max_lines=_env_int(env_map, "LOCAL_TRANSCRIBE_SRT_MAX_LINES", 2),
         max_upload_mb=_env_int(env_map, "LOCAL_TRANSCRIBE_MAX_UPLOAD_MB", 2048),

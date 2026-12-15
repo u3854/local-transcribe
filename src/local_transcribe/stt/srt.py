@@ -16,6 +16,8 @@ import numpy as np
 
 from local_transcribe.config import Settings
 from local_transcribe.storage.cache import format_ms_srt
+from local_transcribe.visual.frames import VisualFrame, read_frame_records
+from local_transcribe.visual.video_frames import extract_video_keyframes
 
 
 class TranscriberBackend(Protocol):
@@ -41,12 +43,15 @@ class SrtCue:
 class SrtJob:
     job_id: str
     source_name: str
+    extract_frames: bool = True
     status: str = "queued"  # queued | extracting | transcribing | done | error
     progress: float = 0.0
     message: str = "Queued"
     duration_sec: float = 0.0
     srt_path: Path | None = None
     srt_text: str = ""
+    frames_dir: Path | None = None
+    frame_count: int = 0
     error: str | None = None
     created_at: str = field(
         default_factory=lambda: datetime.now().isoformat(timespec="seconds")
@@ -56,12 +61,14 @@ class SrtJob:
         return {
             "job_id": self.job_id,
             "source_name": self.source_name,
+            "extract_frames": self.extract_frames,
             "status": self.status,
             "progress": round(self.progress, 3),
             "message": self.message,
             "duration_sec": round(self.duration_sec, 2),
             "has_output": self.srt_path is not None and self.srt_path.is_file(),
             "srt_text": self.srt_text,
+            "frame_count": self.frame_count,
             "error": self.error,
             "created_at": self.created_at,
         }
@@ -321,9 +328,24 @@ class SrtJobManager:
     def active_job_id(self) -> str | None:
         return self._active_job_id
 
-    def start_job(self, media_path: Path, *, source_name: str | None = None) -> SrtJob:
+    def start_job(
+        self,
+        media_path: Path,
+        *,
+        source_name: str | None = None,
+        extract_frames: bool | None = None,
+    ) -> SrtJob:
         job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
-        job = SrtJob(job_id=job_id, source_name=source_name or media_path.name)
+        should_extract = (
+            self.settings.srt_extract_frames_default
+            if extract_frames is None
+            else bool(extract_frames)
+        )
+        job = SrtJob(
+            job_id=job_id,
+            source_name=source_name or media_path.name,
+            extract_frames=should_extract,
+        )
         with self._lock:
             self._jobs[job_id] = job
             self._active_job_id = job_id
@@ -340,11 +362,25 @@ class SrtJobManager:
         with self._lock:
             return self._jobs.get(job_id)
 
+    def list_job_frames(self, job_id: str) -> list[VisualFrame]:
+        job_dir = self.settings.jobs_dir / Path(job_id).name
+        frames_dir = job_dir / "frames"
+        return read_frame_records(frames_dir)
+
+    def get_job_frame_path(self, job_id: str, filename: str) -> Path:
+        job_dir = self.settings.jobs_dir / Path(job_id).name
+        safe_name = Path(filename).name
+        path = job_dir / "frames" / safe_name
+        if not path.is_file():
+            raise FileNotFoundError(f"Job frame not found: {safe_name}")
+        return path
+
     def _run_job(self, job: SrtJob, media_path: Path) -> None:
         job_dir = self.settings.jobs_dir / job.job_id
         job_dir.mkdir(parents=True, exist_ok=True)
         wav_path = job_dir / "audio.wav"
         srt_path = job_dir / "output.srt"
+        frames_dir = job_dir / "frames"
 
         try:
             job.status = "extracting"
@@ -359,12 +395,32 @@ class SrtJobManager:
                 ffprobe_bin=self.settings.ffprobe_bin,
             )
             job.duration_sec = duration
+
+            if job.extract_frames:
+                job.progress = 0.09
+                job.message = "Extracting visual keyframes with ffmpeg..."
+                frames = extract_video_keyframes(
+                    media_path,
+                    frames_dir,
+                    scene_threshold=self.settings.video_scene_threshold,
+                    fallback_interval_sec=self.settings.video_fallback_interval_sec,
+                    max_width=self.settings.visual_max_width,
+                    jpeg_quality=self.settings.visual_jpeg_quality,
+                    change_threshold=self.settings.visual_change_threshold,
+                    max_dup_distance=self.settings.visual_dhash_dup_distance,
+                    max_frames=self.settings.visual_max_frames_per_session,
+                    ffmpeg_bin=self.settings.ffmpeg_bin,
+                    ffprobe_bin=self.settings.ffprobe_bin,
+                )
+                job.frames_dir = frames_dir
+                job.frame_count = len(frames)
+
             job.status = "transcribing"
-            job.progress = 0.12
+            job.progress = 0.14
             job.message = "Loading Whisper model & transcribing..."
 
             def on_progress(frac: float, msg: str) -> None:
-                job.progress = 0.12 + 0.88 * frac
+                job.progress = 0.14 + 0.86 * frac
                 job.message = msg
 
             srt_text = transcribe_wav_to_srt(
@@ -378,7 +434,11 @@ class SrtJobManager:
             job.srt_text = srt_text
             job.status = "done"
             job.progress = 1.0
-            job.message = "SRT ready"
+            job.message = (
+                f"SRT ready ({job.frame_count} keyframe(s))"
+                if job.extract_frames and job.frame_count > 0
+                else "SRT ready"
+            )
         except Exception as exc:
             job.status = "error"
             job.error = str(exc)

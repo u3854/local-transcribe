@@ -710,3 +710,130 @@ select, input[type="text"] {
   border-color: var(--danger);
   color: #fecaca;
 }
+
+/* Visual Cues Filmstrip & Lightbox */
+.btn-visual-active {
+  background: rgba(56, 189, 248, 0.2);
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.visual-strip-section {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface-2);
+  padding: 8px 10px;
+  margin-bottom: 12px;
+}
+
+.srt-frames-section {
+  margin-top: 12px;
+  margin-bottom: 0;
+}
+
+.visual-strip-header {
+  margin-bottom: 8px;
+}
+
+.visual-strip {
+  display: flex;
+  gap: 10px;
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.frame-card {
+  position: relative;
+  flex: 0 0 156px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  overflow: hidden;
+  cursor: pointer;
+}
+.frame-card:hover {
+  border-color: var(--accent);
+}
+.frame-card img {
+  display: block;
+  width: 100%;
+  height: 88px;
+  object-fit: cover;
+  background: #000;
+}
+.frame-card-meta {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 6px;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+.frame-trigger-tag {
+  font-size: 0.65rem;
+  text-transform: uppercase;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--surface-2);
+  color: var(--text);
+}
+.frame-trigger-tag.manual {
+  background: rgba(56, 189, 248, 0.2);
+  color: var(--accent);
+}
+.frame-del-btn {
+  position: absolute;
+  top: 4px;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  background: rgba(15, 17, 23, 0.8);
+  color: var(--text);
+  font-size: 0.75rem;
+  line-height: 1;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.frame-del-btn:hover {
+  border-color: var(--danger);
+  color: #fecaca;
+}
+
+.lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+}
+.lightbox[hidden] {
+  display: none;
+}
+.lightbox-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.75);
+}
+.lightbox-dialog {
+  position: relative;
+  max-width: min(1100px, 95vw);
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  z-index: 1;
+}
+.lightbox-dialog img {
+  max-width: 100%;
+  max-height: calc(92vh - 76px);
+  object-fit: contain;
+  border-radius: 6px;
+  background: #000;
+}

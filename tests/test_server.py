@@ -1,17 +1,27 @@
 """Tests for FastAPI endpoints and WebSocket live transcription."""
 
+from io import BytesIO
 import shutil
 import subprocess
 import time
 from pathlib import Path
 from types import SimpleNamespace
+import zipfile
 
 import numpy as np
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from local_transcribe.config import load_settings
 from local_transcribe.server.app import create_app
+
+
+def _jpeg_bytes(color: tuple[int, int, int]) -> bytes:
+    img = Image.new("RGB", (160, 90), color=color)
+    buf = BytesIO()
+    img.save(buf, format="JPEG")
+    return buf.getvalue()
 
 
 class DummyWhisperEngine:
@@ -46,6 +56,7 @@ class DummyWhisperEngine:
 
 def test_rest_and_ws_client_capture(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_VISUAL_MIN_SAVE_GAP_SEC", "0.0")
     settings = load_settings(project_root=tmp_path)
     engine = DummyWhisperEngine()
     app = create_app(settings, engine=engine)
@@ -55,6 +66,8 @@ def test_rest_and_ws_client_capture(tmp_path: Path, monkeypatch) -> None:
         cfg = client.get("/api/config").json()
         assert cfg["include_timestamps_default"] is False
         assert cfg["shortcuts"]["start_stop"] == "Alt+S"
+        assert cfg["shortcuts"]["grab_frame"] == "Alt+G"
+        assert cfg["shortcuts"]["toggle_visual"] == "Alt+V"
 
         status = client.get("/api/status").json()
         assert status["live"]["state"] == "idle"
@@ -106,6 +119,46 @@ def test_rest_and_ws_client_capture(tmp_path: Path, monkeypatch) -> None:
             assert segment_msg is not None
             assert segment_msg["segment"]["text"] == "Client audio transcribed"
 
+            # Upload visual frames: manual, then identical auto-change (skipped), then changed frame (saved)
+            frame_a = _jpeg_bytes((15, 25, 45))
+            frame_b = _jpeg_bytes((230, 230, 240))
+
+            r_manual = client.post(
+                f"/api/sessions/{session_id}/frames",
+                files={"file": ("grab.jpg", frame_a, "image/jpeg")},
+                data={"trigger": "manual", "target_label": "Zoom"},
+            )
+            assert r_manual.status_code == 200
+            assert r_manual.json()["saved"] is True
+
+            r_dup = client.post(
+                f"/api/sessions/{session_id}/frames",
+                files={"file": ("auto1.jpg", frame_a, "image/jpeg")},
+                data={"trigger": "change", "target_label": "Zoom"},
+            )
+            assert r_dup.status_code == 200
+            assert r_dup.json()["skipped"] is True
+            assert r_dup.json()["reason"] == "unchanged"
+
+            r_changed = client.post(
+                f"/api/sessions/{session_id}/frames",
+                files={"file": ("auto2.jpg", frame_b, "image/jpeg")},
+                data={"trigger": "change", "target_label": "Zoom"},
+            )
+            assert r_changed.status_code == 200
+            assert r_changed.json()["saved"] is True
+
+            listed = client.get(f"/api/sessions/{session_id}/frames").json()["frames"]
+            assert len(listed) == 2
+
+            img_resp = client.get(listed[0]["url"])
+            assert img_resp.status_code == 200
+            assert img_resp.headers["content-type"].startswith("image/jpeg")
+
+            del_resp = client.delete(f"/api/sessions/{session_id}/frames/{listed[1]['filename']}")
+            assert del_resp.status_code == 200
+            assert len(client.get(f"/api/sessions/{session_id}/frames").json()["frames"]) == 1
+
             ws.send_json({"action": "stop"})
             while True:
                 msg = ws.receive_json()
@@ -120,6 +173,23 @@ def test_rest_and_ws_client_capture(tmp_path: Path, monkeypatch) -> None:
             f"/api/sessions/{session_id}/export?timestamps=true"
         ).text
         assert "] Client audio transcribed" in ts_text
+
+        # .md export automatically creates a .zip bundle when visual cues exist
+        md_zip_resp = client.get(f"/api/sessions/{session_id}/export?fmt=md")
+        assert md_zip_resp.status_code == 200
+        assert md_zip_resp.headers["content-type"] == "application/zip"
+        assert ".zip" in md_zip_resp.headers["content-disposition"]
+        with zipfile.ZipFile(BytesIO(md_zip_resp.content), "r") as zf:
+            names = set(zf.namelist())
+            assert "transcript.md" in names
+            assert f"frames/{listed[0]['filename']}" in names
+
+        # Removing the remaining frame reverts ?fmt=md to plain Markdown
+        assert client.delete(f"/api/sessions/{session_id}/frames/{listed[0]['filename']}").status_code == 200
+        md_plain_resp = client.get(f"/api/sessions/{session_id}/export?fmt=md")
+        assert md_plain_resp.status_code == 200
+        assert md_plain_resp.headers["content-type"].startswith("text/plain")
+        assert ".md" in md_plain_resp.headers["content-disposition"]
 
         # Cache stats & clear
         clear_res = client.post("/api/cache/clear", json={"scope": "all"}).json()
@@ -171,9 +241,73 @@ def test_srt_upload_and_local_endpoints(tmp_path: Path, monkeypatch) -> None:
                 break
             time.sleep(0.05)
 
+
+def test_server_manual_visual_grab_endpoint(tmp_path: Path, monkeypatch) -> None:
+    class FakeServerAudioCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setattr("local_transcribe.server.app.ServerAudioCapture", FakeServerAudioCapture)
+    monkeypatch.setattr(
+        "local_transcribe.server.app.grab_mac_target_jpeg",
+        lambda settings, target_type="display", target_id=0: (
+            _jpeg_bytes((40, 120, 200)),
+            "Zoom — Weekly Sync",
+        ),
+    )
+    settings = load_settings(project_root=tmp_path)
+    app = create_app(settings, engine=DummyWhisperEngine())
+
+    with TestClient(app) as client:
+        # Grab before session active returns 400
+        bad = client.post("/api/live/visual/grab")
+        assert bad.status_code == 400
+
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {
+                    "action": "start",
+                    "mode": "server",
+                    "source": "mic",
+                    "visual": {"recording": False, "mode": "change"},
+                }
+            )
+            deadline = time.monotonic() + 2.0
+            started = False
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg["type"] == "state" and msg["state"] == "recording":
+                    started = True
+                    break
+
+            assert started is True
+            grab = client.post("/api/live/visual/grab")
+            assert grab.status_code == 200
+            assert grab.json()["frame"]["target_label"] == "Zoom — Weekly Sync"
+            assert grab.json()["frame"]["trigger"] == "manual"
+
+            ws.send_json({"action": "stop"})
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "state" and msg["state"] == "idle":
+                    break
+
         assert job_data is not None
         assert job_data["status"] == "done"
         assert "Client audio transcribed" in job_data["srt_text"]
+        assert job_data["frame_count"] >= 1
+
+        job_frames = client.get(f"/api/srt/jobs/{job_id}/frames").json()["frames"]
+        assert len(job_frames) >= 1
+        assert client.get(job_frames[0]["url"]).status_code == 200
 
         dl = client.get(f"/api/srt/jobs/{job_id}/download")
         assert dl.status_code == 200
@@ -191,3 +325,62 @@ def test_srt_upload_and_local_endpoints(tmp_path: Path, monkeypatch) -> None:
             if r["status"] in ("done", "error"):
                 break
             time.sleep(0.05)
+
+
+def test_server_manual_visual_grab_endpoint(tmp_path: Path, monkeypatch) -> None:
+    class FakeServerAudioCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            pass
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setattr("local_transcribe.server.app.ServerAudioCapture", FakeServerAudioCapture)
+    monkeypatch.setattr(
+        "local_transcribe.server.app.grab_mac_target_jpeg",
+        lambda settings, target_type="display", target_id=0: (
+            _jpeg_bytes((40, 120, 200)),
+            "Zoom — Weekly Sync",
+        ),
+    )
+    settings = load_settings(project_root=tmp_path)
+    app = create_app(settings, engine=DummyWhisperEngine())
+
+    with TestClient(app) as client:
+        # Grab before session active returns 400
+        bad = client.post("/api/live/visual/grab")
+        assert bad.status_code == 400
+
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {
+                    "action": "start",
+                    "mode": "server",
+                    "source": "mic",
+                    "visual": {"recording": False, "mode": "change"},
+                }
+            )
+            deadline = time.monotonic() + 2.0
+            started = False
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg["type"] == "state" and msg["state"] == "recording":
+                    started = True
+                    break
+
+            assert started is True
+            grab = client.post("/api/live/visual/grab")
+            assert grab.status_code == 200
+            assert grab.json()["frame"]["target_label"] == "Zoom — Weekly Sync"
+            assert grab.json()["frame"]["trigger"] == "manual"
+
+            ws.send_json({"action": "stop"})
+            while True:
+                msg = ws.receive_json()
+                if msg["type"] == "state" and msg["state"] == "idle":
+                    break

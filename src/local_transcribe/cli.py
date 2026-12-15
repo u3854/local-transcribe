@@ -18,8 +18,15 @@ from local_transcribe.audio.server_capture import (
 )
 from local_transcribe.config import Settings, get_settings
 from local_transcribe.server.app import create_app
+from local_transcribe.server.isolated_app import (
+    get_server_app_status,
+    launch_server_app,
+    stop_server_app,
+)
 from local_transcribe.stt.srt import extract_audio_wav, transcribe_wav_to_srt
 from local_transcribe.stt.whisper_engine import WhisperEngine
+from local_transcribe.visual.mac_capture import ensure_sc_screen_helper, list_capture_targets
+from local_transcribe.visual.video_frames import extract_video_keyframes
 
 
 def _detect_lan_ip() -> str | None:
@@ -74,7 +81,26 @@ def _ensure_self_signed_cert(settings: Settings) -> tuple[Path, Path]:
     return cert_path, key_path
 
 
+def _collect_serve_args(args: argparse.Namespace) -> list[str]:
+    forwarded: list[str] = []
+    if args.host:
+        forwarded.extend(["--host", str(args.host)])
+    if args.port:
+        forwarded.extend(["--port", str(args.port)])
+    if args.https:
+        forwarded.append("--https")
+    if args.preload:
+        forwarded.append("--preload")
+    if args.no_keep_loaded:
+        forwarded.append("--no-keep-loaded")
+    return forwarded
+
+
 def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
+    if getattr(args, "isolated_app", False):
+        launch_server_app(settings, serve_args=_collect_serve_args(args), detach=False)
+        return
+
     host = args.host or settings.host
     port = args.port or settings.port
     use_https = args.https or settings.https
@@ -134,6 +160,23 @@ def _cmd_srt(args: argparse.Namespace, settings: Settings) -> None:
         )
         out_path.write_text(srt_text, encoding="utf-8")
         print(f"Saved subtitles to {out_path}")
+
+        if args.extract_frames:
+            frames_dir = out_path.parent / f"{out_path.stem}_frames"
+            frames = extract_video_keyframes(
+                media_path,
+                frames_dir,
+                scene_threshold=settings.video_scene_threshold,
+                fallback_interval_sec=settings.video_fallback_interval_sec,
+                max_width=settings.visual_max_width,
+                jpeg_quality=settings.visual_jpeg_quality,
+                change_threshold=settings.visual_change_threshold,
+                max_dup_distance=settings.visual_dhash_dup_distance,
+                max_frames=settings.visual_max_frames_per_session,
+                ffmpeg_bin=settings.ffmpeg_bin,
+                ffprobe_bin=settings.ffprobe_bin,
+            )
+            print(f"Extracted {len(frames)} unique visual keyframe(s) to {frames_dir}")
     finally:
         tmp_wav.unlink(missing_ok=True)
         engine.unload()
@@ -150,8 +193,43 @@ def _cmd_devices(settings: Settings) -> None:
 
 
 def _cmd_setup_audio(settings: Settings) -> None:
-    path = ensure_sc_helper(settings)
-    print(f"Compiled ScreenCaptureKit audio helper at: {path}")
+    audio_path = ensure_sc_helper(settings)
+    print(f"Compiled ScreenCaptureKit audio helper at: {audio_path}")
+    screen_path = ensure_sc_screen_helper(settings)
+    print(f"Compiled ScreenCaptureKit visual helper at: {screen_path}")
+
+
+def _cmd_windows(settings: Settings) -> None:
+    res = list_capture_targets(settings)
+    if res.get("error"):
+        print(f"Error: {res['error']}", file=sys.stderr)
+        sys.exit(1)
+    print("Capturable macOS windows & displays:")
+    for t in res.get("targets", []):
+        tag = "[MEETING]" if t.get("is_meeting_app") else f"[{t.get('target_type', 'window').upper()}]"
+        print(f"  {tag} id={t['target_id']} {t['label']} ({t['width']}x{t['height']})")
+
+
+def _cmd_server_app(args: argparse.Namespace, settings: Settings) -> None:
+    if args.status:
+        st = get_server_app_status(settings)
+        if st["running"]:
+            print(f"LocalTranscribeServer.app is running (app PID {st['app_pid']}, server PID {st['server_pid']})")
+            print(f"Logs: {st['log_file']}")
+        else:
+            print("LocalTranscribeServer.app is not running.")
+        return
+
+    if args.stop:
+        stopped = stop_server_app(settings)
+        print("Stopped LocalTranscribeServer.app." if stopped else "LocalTranscribeServer.app is not running.")
+        return
+
+    launch_server_app(
+        settings,
+        serve_args=_collect_serve_args(args),
+        detach=bool(args.detach),
+    )
 
 
 def main() -> None:
@@ -159,28 +237,56 @@ def main() -> None:
     parser = argparse.ArgumentParser(prog="local-transcribe")
     sub = parser.add_subparsers(dest="command")
 
+    def add_serve_flags(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--host", default=None, help=f"Bind host (default: {settings.host})")
+        p.add_argument("--port", type=int, default=None, help=f"Bind port (default: {settings.port})")
+        p.add_argument("--https", action="store_true", help="Serve over HTTPS using a self-signed cert in ./.cache/certs/")
+        p.add_argument("--preload", action="store_true", help="Load Whisper model immediately on server startup")
+        p.add_argument("--no-keep-loaded", action="store_true", help="Unload Whisper model after stopping a live session")
+
     serve_p = sub.add_parser("serve", help="Start the local-transcribe web server")
-    serve_p.add_argument("--host", default=None, help=f"Bind host (default: {settings.host})")
-    serve_p.add_argument("--port", type=int, default=None, help=f"Bind port (default: {settings.port})")
-    serve_p.add_argument("--https", action="store_true", help="Serve over HTTPS using a self-signed cert in ./.cache/certs/")
-    serve_p.add_argument("--preload", action="store_true", help="Load Whisper model immediately on server startup")
-    serve_p.add_argument("--no-keep-loaded", action="store_true", help="Unload Whisper model after stopping a live session")
+    add_serve_flags(serve_p)
+    serve_p.add_argument(
+        "--isolated-app",
+        action="store_true",
+        help="Run inside ./.cache/LocalTranscribeServer.app so macOS permissions isolate from terminal apps",
+    )
+
+    app_p = sub.add_parser(
+        "server-app",
+        help="Run or manage the isolated ./.cache/LocalTranscribeServer.app bundle (macOS TCC isolation)",
+    )
+    add_serve_flags(app_p)
+    app_p.add_argument("--detach", action="store_true", help="Leave LocalTranscribeServer.app running in background")
+    app_p.add_argument("--stop", action="store_true", help="Stop running LocalTranscribeServer.app")
+    app_p.add_argument("--status", action="store_true", help="Check status of LocalTranscribeServer.app")
 
     srt_p = sub.add_parser("srt", help="Generate an .srt file from a video or audio file")
     srt_p.add_argument("input", help="Path to video or audio file")
     srt_p.add_argument("-o", "--output", default=None, help="Output .srt path")
+    srt_p.add_argument(
+        "--extract-frames",
+        action="store_true",
+        default=False,
+        help="Extract deduplicated visual keyframes alongside the .srt",
+    )
 
     sub.add_parser("devices", help="List available server audio input devices")
-    sub.add_parser("setup-audio", help="Compile the macOS ScreenCaptureKit audio helper")
+    sub.add_parser("windows", help="List capturable macOS windows & displays")
+    sub.add_parser("setup-audio", help="Compile macOS ScreenCaptureKit audio & visual helpers")
 
     args = parser.parse_args()
     if args.command in (None, "serve"):
         if args.command is None:
             args = serve_p.parse_args([])
         _cmd_serve(args, settings)
+    elif args.command == "server-app":
+        _cmd_server_app(args, settings)
     elif args.command == "srt":
         _cmd_srt(args, settings)
     elif args.command == "devices":
         _cmd_devices(settings)
+    elif args.command == "windows":
+        _cmd_windows(settings)
     elif args.command == "setup-audio":
         _cmd_setup_audio(settings)

@@ -43,9 +43,9 @@ def list_input_devices() -> list[dict]:
     return devices
 
 
-def sc_helper_status(settings: Settings) -> dict:
-    """Report whether ScreenCaptureKit helper is available / compiled."""
-    bin_path = settings.bin_dir / "sc_audio_capture"
+def swift_helper_status(settings: Settings, bin_name: str) -> dict:
+    """Report whether a ScreenCaptureKit Swift helper is supported and compiled."""
+    bin_path = settings.bin_dir / bin_name
     swiftc = shutil.which("swiftc")
     return {
         "supported": sys.platform == "darwin" and swiftc is not None,
@@ -54,17 +54,24 @@ def sc_helper_status(settings: Settings) -> dict:
     }
 
 
-def ensure_sc_helper(settings: Settings) -> Path:
-    """Compile the ScreenCaptureKit Swift audio helper on macOS if needed."""
+def compile_swift_helper(
+    settings: Settings,
+    *,
+    source_path: Path,
+    bin_name: str,
+    frameworks: list[str],
+    label: str = "ScreenCaptureKit helper",
+) -> Path:
+    """Compile and cache a Swift helper binary under `CACHE_DIR/bin/` if needed."""
     if sys.platform != "darwin":
-        raise RuntimeError("ScreenCaptureKit system audio capture is only supported on macOS.")
+        raise RuntimeError(f"{label} is only supported on macOS.")
     swiftc = shutil.which("swiftc")
     if not swiftc:
         raise RuntimeError("Swift compiler (swiftc) not found. Install Xcode Command Line Tools.")
 
     settings.bin_dir.mkdir(parents=True, exist_ok=True)
-    bin_path = settings.bin_dir / "sc_audio_capture"
-    if bin_path.is_file() and bin_path.stat().st_mtime >= _SWIFT_SOURCE.stat().st_mtime:
+    bin_path = settings.bin_dir / bin_name
+    if bin_path.is_file() and bin_path.stat().st_mtime >= source_path.stat().st_mtime:
         return bin_path
 
     module_cache = settings.cache_dir / "swift-module-cache"
@@ -75,22 +82,32 @@ def ensure_sc_helper(settings: Settings) -> Path:
         "-parse-as-library",
         "-module-cache-path",
         str(module_cache),
-        str(_SWIFT_SOURCE),
-        "-framework",
-        "ScreenCaptureKit",
-        "-framework",
-        "AVFoundation",
-        "-framework",
-        "CoreMedia",
-        "-framework",
-        "Foundation",
-        "-o",
-        str(bin_path),
+        str(source_path),
     ]
+    for fw in frameworks:
+        cmd.extend(["-framework", fw])
+    cmd.extend(["-o", str(bin_path)])
+
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0:
-        raise RuntimeError(f"Failed to compile ScreenCaptureKit helper:\n{res.stderr.strip()}")
+        raise RuntimeError(f"Failed to compile {label}:\n{res.stderr.strip()}")
     return bin_path
+
+
+def sc_helper_status(settings: Settings) -> dict:
+    """Report whether ScreenCaptureKit audio helper is available / compiled."""
+    return swift_helper_status(settings, "sc_audio_capture")
+
+
+def ensure_sc_helper(settings: Settings) -> Path:
+    """Compile the ScreenCaptureKit Swift audio helper on macOS if needed."""
+    return compile_swift_helper(
+        settings,
+        source_path=_SWIFT_SOURCE,
+        bin_name="sc_audio_capture",
+        frameworks=["ScreenCaptureKit", "AVFoundation", "CoreMedia", "Foundation"],
+        label="ScreenCaptureKit audio helper",
+    )
 
 
 class ServerAudioCapture:

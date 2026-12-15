@@ -5,12 +5,23 @@ from __future__ import annotations
 import json
 import shutil
 import uuid
+import zipfile
 from dataclasses import asdict, dataclass
 from datetime import datetime
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal
 
 from local_transcribe.config import Settings
+from local_transcribe.visual.frames import (
+    FrameSignature,
+    FrameTrigger,
+    VisualFrame,
+    deduplicate_frames_in_dir,
+    delete_frame_file,
+    read_frame_records,
+    save_frame_bytes,
+)
 
 ClearScope = Literal["uploads_and_jobs", "sessions", "all"]
 
@@ -79,6 +90,7 @@ class CacheManager:
         )
         (session_dir / "segments.jsonl").touch()
         (session_dir / "transcript.txt").touch()
+        (session_dir / "frames").mkdir(parents=True, exist_ok=True)
         return meta
 
     def append_segment(self, session_id: str, segment: TranscriptSegment) -> None:
@@ -113,7 +125,9 @@ class CacheManager:
             except json.JSONDecodeError:
                 continue
             segments = self.read_segments(path.name)
+            frames = self.list_session_frames(path.name)
             meta["segment_count"] = len(segments)
+            meta["frame_count"] = len(frames)
             meta["preview"] = " ".join(s.text for s in segments[:3])[:140]
             meta["size_bytes"] = _dir_size(path)
             sessions.append(meta)
@@ -142,7 +156,67 @@ class CacheManager:
             raise FileNotFoundError(f"Session not found: {session_id}")
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
         segments = [s.to_dict() for s in self.read_segments(session_id)]
-        return {"meta": meta, "segments": segments}
+        frames = [f.to_dict() for f in self.list_session_frames(session_id)]
+        return {"meta": meta, "segments": segments, "frames": frames}
+
+    def session_frames_dir(self, session_id: str) -> Path:
+        session_dir = self._session_dir(session_id)
+        if not session_dir.exists():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        return session_dir / "frames"
+
+    def list_session_frames(self, session_id: str) -> list[VisualFrame]:
+        frames_dir = self.session_frames_dir(session_id)
+        return read_frame_records(frames_dir)
+
+    def save_session_frame(
+        self,
+        session_id: str,
+        image_bytes: bytes,
+        *,
+        index: int,
+        timestamp_ms: int,
+        capture_mode: str,
+        trigger: FrameTrigger,
+        target_label: str,
+        diff_score: float = 1.0,
+        signature: FrameSignature | None = None,
+    ) -> tuple[VisualFrame, FrameSignature]:
+        frames_dir = self.session_frames_dir(session_id)
+        return save_frame_bytes(
+            frames_dir,
+            image_bytes,
+            index=index,
+            timestamp_ms=timestamp_ms,
+            capture_mode=capture_mode,
+            trigger=trigger,
+            target_label=target_label,
+            max_width=self.settings.visual_max_width,
+            jpeg_quality=self.settings.visual_jpeg_quality,
+            diff_score=diff_score,
+            signature=signature,
+        )
+
+    def get_session_frame_path(self, session_id: str, filename: str) -> Path:
+        frames_dir = self.session_frames_dir(session_id)
+        safe_name = Path(filename).name
+        path = frames_dir / safe_name
+        if not path.is_file():
+            raise FileNotFoundError(f"Frame not found: {safe_name}")
+        return path
+
+    def delete_session_frame(self, session_id: str, filename: str) -> bool:
+        frames_dir = self.session_frames_dir(session_id)
+        return delete_frame_file(frames_dir, filename)
+
+    def dedupe_session_frames(self, session_id: str) -> dict[str, Any]:
+        frames_dir = self.session_frames_dir(session_id)
+        return deduplicate_frames_in_dir(
+            frames_dir,
+            change_threshold=self.settings.visual_change_threshold,
+            max_dup_distance=self.settings.visual_dhash_dup_distance,
+            keep_manual=True,
+        )
 
     def export_session(
         self,
@@ -166,11 +240,33 @@ class CacheManager:
 
         lines: list[str] = []
         if fmt == "md":
+            frames = self.list_session_frames(session_id)
             lines.append(f"# Transcript — {meta.get('created_at', session_id)}")
             lines.append(
                 f"_Mode: {meta.get('capture_mode')} · Source: {meta.get('source_type')} · Model: {meta.get('model_id')}_"
             )
             lines.append("")
+
+            timeline: list[tuple[int, int, Any]] = [
+                (seg.start_ms, 0, seg) for seg in segments
+            ]
+            for frame in frames:
+                timeline.append((frame.timestamp_ms, 1, frame))
+            timeline.sort(key=lambda item: (item[0], item[1]))
+
+            for _, kind, item in timeline:
+                if kind == 0:
+                    if include_timestamps:
+                        lines.append(f"[{item.wall_time}] {item.text}")
+                    else:
+                        lines.append(item.text)
+                else:
+                    clock = format_ms_clock(item.timestamp_ms)
+                    alt = f"{clock} · {item.trigger} · {item.target_label}"
+                    lines.append("")
+                    lines.append(f"![{alt}](frames/{item.filename})")
+                    lines.append("")
+            return "\n".join(lines) + ("\n" if lines else "")
 
         for seg in segments:
             if include_timestamps:
@@ -180,6 +276,31 @@ class CacheManager:
                 lines.append(seg.text)
 
         return "\n".join(lines) + ("\n" if lines else "")
+
+    def export_session_zip(
+        self,
+        session_id: str,
+        *,
+        include_timestamps: bool = False,
+    ) -> bytes:
+        """Bundle `transcript.md` plus captured `frames/` JPEGs and `frames.jsonl` into a ZIP."""
+        md_text = self.export_session(
+            session_id, fmt="md", include_timestamps=include_timestamps
+        )
+        frames_dir = self.session_frames_dir(session_id)
+        frames = self.list_session_frames(session_id)
+
+        buf = BytesIO()
+        with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("transcript.md", md_text.encode("utf-8"))
+            jsonl_path = frames_dir / "frames.jsonl"
+            if jsonl_path.is_file():
+                zf.write(jsonl_path, arcname="frames/frames.jsonl")
+            for frame in frames:
+                img_path = frames_dir / Path(frame.filename).name
+                if img_path.is_file():
+                    zf.write(img_path, arcname=f"frames/{img_path.name}")
+        return buf.getvalue()
 
     def get_cache_stats(self) -> dict[str, Any]:
         """Compute disk usage across all cache buckets."""
