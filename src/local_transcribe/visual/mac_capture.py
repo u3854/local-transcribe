@@ -30,6 +30,7 @@ def ensure_sc_screen_helper(settings: Settings) -> Path:
         source_path=_SWIFT_SCREEN_SOURCE,
         bin_name="sc_screen_capture",
         frameworks=[
+            "AppKit",
             "ScreenCaptureKit",
             "CoreGraphics",
             "ImageIO",

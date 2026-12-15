@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -235,9 +236,15 @@ private func grabTarget(
     )
 }
 
+@MainActor
 @main
 struct SCScreenCaptureCLI {
     static func main() async {
+        // Initialize WindowServer / CoreGraphics connection before SCScreenshotManager calls
+        _ = CGMainDisplayID()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
         let flags = parseArgs(CommandLine.arguments)
         do {
             if flags["list-windows"] == "true" {
