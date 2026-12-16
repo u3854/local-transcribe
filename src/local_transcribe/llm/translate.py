@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from local_transcribe.config import Settings
 from local_transcribe.llm.client import (
+    LlmTraceRecorder,
     OpenAICompatClient,
     cooperative_cooldown,
     encode_image_data_url,
@@ -65,6 +66,7 @@ class SrtTranslationResult:
     used_frame_count: int = 0
     fallback_cues: int = 0
     scene_briefs: list[str] = field(default_factory=list)
+    trace_summary: dict[str, Any] | None = None
 
 
 def _hms_to_ms(h: str, m: str, s: str, ms: str) -> int:
@@ -160,7 +162,7 @@ def _build_scene_brief_messages(
     frames_dir: Path | None,
     settings: Settings,
     glossary: str,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """Build Call A messages: prev summary + up to 2 equidistant frames + 10 raw cues -> S_k."""
     system_lines = [
         "Summarize the scene, topic, speaker context, and any proper nouns or on-screen terms for these subtitle lines in 2-3 concise sentences.",
@@ -182,15 +184,17 @@ def _build_scene_brief_messages(
 
     content_parts: list[dict[str, Any]] = [{"type": "text", "text": "\n\n".join(intro_parts)}]
     used_vision = False
+    attached_frames_meta: list[dict[str, Any]] = []
     if frames_dir is not None and batch_frames:
         for idx, frame in enumerate(batch_frames, start=1):
             img_path = frames_dir / frame.filename
             if not img_path.is_file():
                 continue
+            clock = format_ms_clock(frame.timestamp_ms)
             content_parts.append(
                 {
                     "type": "text",
-                    "text": f"[Keyframe {idx} at {format_ms_clock(frame.timestamp_ms)}]",
+                    "text": f"[Keyframe {idx} at {clock}]",
                 }
             )
             content_parts.append(
@@ -205,6 +209,15 @@ def _build_scene_brief_messages(
                     },
                 }
             )
+            attached_frames_meta.append(
+                {
+                    "alias": f"Keyframe {idx}",
+                    "filename": frame.filename,
+                    "timestamp_ms": frame.timestamp_ms,
+                    "clock": clock,
+                    "trigger": frame.trigger,
+                }
+            )
             used_vision = True
 
     if not used_vision:
@@ -214,6 +227,7 @@ def _build_scene_brief_messages(
                 {"role": "user", "content": content_parts[0]["text"]},
             ],
             False,
+            [],
         )
 
     return (
@@ -222,6 +236,7 @@ def _build_scene_brief_messages(
             {"role": "user", "content": content_parts},
         ],
         True,
+        attached_frames_meta,
     )
 
 
@@ -287,6 +302,9 @@ def _translate_batch_cues(
     glossary: str,
     reasoning_effort: str,
     settings: Settings,
+    trace_recorder: LlmTraceRecorder | None = None,
+    batch_index: int = 1,
+    total_batches: int = 1,
 ) -> tuple[dict[int, str], int]:
     """Call B: Translate exact cue indices using ONLY current batch `scene_brief` S_k."""
     expected_indices = [c.index for c in batch]
@@ -316,6 +334,16 @@ def _translate_batch_cues(
 
     last_raw = ""
     for attempt in range(3):
+        stage = (
+            f"batch_{batch_index}_translate"
+            if attempt == 0
+            else f"batch_{batch_index}_translate_retry_{attempt}"
+        )
+        label = (
+            f"Batch {batch_index}/{total_batches} Translate"
+            if attempt == 0
+            else f"Batch {batch_index}/{total_batches} Translate (Retry {attempt})"
+        )
         raw = client.chat_completion(
             messages,
             temperature=min(0.2, settings.llm_temperature),
@@ -323,6 +351,9 @@ def _translate_batch_cues(
             response_format=_SRT_TRANSLATION_SCHEMA,
             reasoning_effort=reasoning_effort,
             use_vision=False,
+            trace=trace_recorder,
+            trace_stage=stage,
+            trace_label=label,
         )
         last_raw = raw
         mapped = _extract_translation_map(raw, expected_indices)
@@ -393,6 +424,7 @@ def run_srt_translation_pipeline(
     cooldown_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[float, int, int, str], None] | None = None,
+    trace_recorder: LlmTraceRecorder | None = None,
 ) -> SrtTranslationResult:
     """Translate an SRT file in scene-grounded batches with strict timestamp/index fidelity."""
     lang = target_language.strip()
@@ -461,7 +493,7 @@ def run_srt_translation_pipeline(
         )
 
         _report(f"Summarizing scene {b_idx}/{total_batches}...")
-        brief_msgs, used_vision = _build_scene_brief_messages(
+        brief_msgs, used_vision, attached_frames_meta = _build_scene_brief_messages(
             batch,
             batch_frames,
             prior_brief=prior_brief,
@@ -479,6 +511,10 @@ def run_srt_translation_pipeline(
             max_tokens=180,
             reasoning_effort=effort,
             use_vision=used_vision,
+            trace=trace_recorder,
+            trace_stage=f"batch_{b_idx}_scene_brief",
+            trace_label=f"Batch {b_idx}/{total_batches} Scene Brief",
+            trace_meta={"frames": attached_frames_meta},
         ).strip()
         scene_briefs.append(scene_brief)
         completed_steps += 1
@@ -495,6 +531,9 @@ def run_srt_translation_pipeline(
             glossary=glossary,
             reasoning_effort=effort,
             settings=settings,
+            trace_recorder=trace_recorder,
+            batch_index=b_idx,
+            total_batches=total_batches,
         )
         fallback_total += fallback_cnt
         completed_steps += 1
@@ -533,6 +572,11 @@ def run_srt_translation_pipeline(
             )
             if not ok:
                 raise SrtTranslationCancelled("SRT translation cancelled by user.")
+            if trace_recorder is not None:
+                trace_recorder.add_cooldown(
+                    eff_cooldown_sec,
+                    reason=f"After batch {b_idx}/{total_batches}",
+                )
 
     if on_progress:
         on_progress(1.0, total_steps, total_steps, f"Translated {len(translated_cues)} cues")
@@ -545,4 +589,5 @@ def run_srt_translation_pipeline(
         used_frame_count=len(used_frame_ids),
         fallback_cues=fallback_total,
         scene_briefs=scene_briefs,
+        trace_summary=trace_recorder.summary() if trace_recorder is not None else None,
     )

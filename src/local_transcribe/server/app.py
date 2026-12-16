@@ -1357,6 +1357,52 @@ def create_app(
 
     # --- Phase 2 LLM: Status, Session Notes & SRT Translation ---
 
+    def _enrich_trace_urls(trace_payload: dict[str, Any]) -> dict[str, Any]:
+        kind = trace_payload.get("kind")
+        target_id = str(trace_payload.get("target_id") or "")
+        if kind == "notes" and target_id:
+            prefix = f"/api/sessions/{target_id}/frames"
+        elif kind == "translate" and target_id:
+            prefix = f"/api/srt/jobs/{target_id}/frames"
+        else:
+            prefix = ""
+        if not prefix:
+            return trace_payload
+        out = dict(trace_payload)
+        enriched_steps: list[dict[str, Any]] = []
+        for step in trace_payload.get("steps") or []:
+            s = dict(step)
+            frames_out = []
+            for f in s.get("attached_frames") or []:
+                f_copy = dict(f)
+                fname = f_copy.get("filename")
+                if fname and not f_copy.get("url"):
+                    f_copy["url"] = f"{prefix}/{fname}"
+                frames_out.append(f_copy)
+            s["attached_frames"] = frames_out
+            if isinstance(s.get("messages"), list):
+                msgs_out = []
+                for m in s["messages"]:
+                    m_copy = dict(m)
+                    content = m_copy.get("content")
+                    if isinstance(content, list):
+                        parts_out = []
+                        for p in content:
+                            if isinstance(p, dict) and p.get("type") == "image_ref":
+                                p_copy = dict(p)
+                                fname = p_copy.get("filename")
+                                if fname and not p_copy.get("url"):
+                                    p_copy["url"] = f"{prefix}/{fname}"
+                                parts_out.append(p_copy)
+                            else:
+                                parts_out.append(p)
+                        m_copy["content"] = parts_out
+                    msgs_out.append(m_copy)
+                s["messages"] = msgs_out
+            enriched_steps.append(s)
+        out["steps"] = enriched_steps
+        return out
+
     @app.get("/api/llm/status")
     async def get_llm_status():
         health = await asyncio.to_thread(resolved_llm_client.check_health)
@@ -1379,6 +1425,13 @@ def create_app(
         if job is None:
             raise HTTPException(status_code=404, detail="LLM job not found")
         return job.to_dict()
+
+    @app.get("/api/llm/jobs/{llm_job_id}/trace")
+    async def get_llm_job_trace(llm_job_id: str):
+        trace = llm_manager.get_job_trace(llm_job_id)
+        if trace is None:
+            raise HTTPException(status_code=404, detail="Trace not found for LLM job")
+        return _enrich_trace_urls(trace)
 
     @app.post("/api/llm/jobs/{llm_job_id}/cancel")
     async def cancel_llm_job(llm_job_id: str):
@@ -1413,6 +1466,14 @@ def create_app(
             return {"notes": cache.list_session_notes(session_id)}
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
+
+    @app.get("/api/sessions/{session_id}/notes/{note_id}/trace")
+    async def get_session_note_trace(session_id: str, note_id: str):
+        try:
+            trace = cache.get_session_note_trace(session_id, note_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Trace not found for note")
+        return _enrich_trace_urls(trace)
 
     @app.get("/api/sessions/{session_id}/notes/{note_id}/export")
     async def export_session_note(session_id: str, note_id: str):
@@ -1465,6 +1526,14 @@ def create_app(
     @app.get("/api/srt/jobs/{job_id}/translations")
     async def list_srt_translations(job_id: str):
         return {"translations": cache.list_srt_translations(job_id)}
+
+    @app.get("/api/srt/jobs/{job_id}/translations/{trans_id}/trace")
+    async def get_srt_translation_trace(job_id: str, trans_id: str):
+        try:
+            trace = cache.get_srt_translation_trace(job_id, trans_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Trace not found for translation")
+        return _enrich_trace_urls(trace)
 
     @app.get("/api/srt/jobs/{job_id}/translations/{trans_id}/download")
     async def download_srt_translation(job_id: str, trans_id: str):

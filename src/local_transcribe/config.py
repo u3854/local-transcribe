@@ -147,6 +147,7 @@ class Settings:
     llm_cooldown_every_n_batches: int = 3
     llm_cooldown_sec: float = 60.0
     llm_auto_unload_whisper: bool = True
+    llm_save_trace: bool = True
 
     @property
     def sessions_dir(self) -> Path:
@@ -221,6 +222,7 @@ class Settings:
                 "cooldown_every_n_batches": self.llm_cooldown_every_n_batches,
                 "cooldown_sec": self.llm_cooldown_sec,
                 "auto_unload_whisper": self.llm_auto_unload_whisper,
+                "save_trace": self.llm_save_trace,
             },
         }
 
@@ -367,6 +369,9 @@ def load_settings(project_root: Path | None = None) -> Settings:
         ),
         llm_auto_unload_whisper=_env_bool(
             env_map, "LOCAL_TRANSCRIBE_LLM_AUTO_UNLOAD_WHISPER", True
+        ),
+        llm_save_trace=_env_bool(
+            env_map, "LOCAL_TRANSCRIBE_LLM_SAVE_TRACE", True
         ),
     )
     settings.ensure_cache_dirs()

@@ -20,7 +20,12 @@ from PIL import Image
 
 from local_transcribe.config import load_settings
 from local_transcribe.llm.chunker import build_note_chunks
-from local_transcribe.llm.client import OpenAICompatClient, strip_reasoning_tags
+from local_transcribe.llm.client import (
+    LlmClientError,
+    LlmTraceRecorder,
+    OpenAICompatClient,
+    strip_reasoning_tags,
+)
 from local_transcribe.llm.notes import run_notes_pipeline
 from local_transcribe.llm.translate import (
     SrtTranslationCancelled,
@@ -505,7 +510,14 @@ def test_api_phase2_endpoints_lazy_frames_and_whisper_unload(tmp_path: Path):
         payload = json.loads(request.content.decode("utf-8"))
         sys_txt = payload["messages"][0]["content"]
         if "summarize the scene" in sys_txt.lower():
-            return httpx.Response(200, json={"choices": [{"message": {"content": "Slide scene brief."}}]})
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": {"content": "Slide scene brief."}}],
+                    "usage": {"prompt_tokens": 180, "completion_tokens": 22, "total_tokens": 202},
+                    "timings": {"predicted_per_second": 42.5, "prompt_ms": 110.0, "predicted_ms": 510.0},
+                },
+            )
         if "precise subtitle translator" in sys_txt.lower():
             user_txt = payload["messages"][1]["content"]
             cues = json.loads(user_txt.split("Cues to translate (preserve exact indices):\n", 1)[1])
@@ -514,12 +526,18 @@ def test_api_phase2_endpoints_lazy_frames_and_whisper_unload(tmp_path: Path):
                 json={
                     "choices": [
                         {"message": {"content": json.dumps({"translations": [{"index": c["index"], "text": f"FR {c['index']}"} for c in cues]})}}
-                    ]
+                    ],
+                    "usage": {"prompt_tokens": 240, "completion_tokens": 45, "total_tokens": 285},
+                    "timings": {"predicted_per_second": 38.0, "prompt_ms": 95.0, "predicted_ms": 1180.0},
                 },
             )
         return httpx.Response(
             200,
-            json={"choices": [{"message": {"content": "# Session Summary\n- Confirmed API [[V1]]"}}]},
+            json={
+                "choices": [{"message": {"content": "# Session Summary\n- Confirmed API [[V1]]"}}],
+                "usage": {"prompt_tokens": 310, "completion_tokens": 30, "total_tokens": 340},
+                "timings": {"predicted_per_second": 35.0},
+            },
         )
 
     mock_client = OpenAICompatClient(cfg, transport=httpx.MockTransport(handler))
@@ -574,6 +592,27 @@ def test_api_phase2_endpoints_lazy_frames_and_whisper_unload(tmp_path: Path):
         assert exp.status_code == 200
         assert exp.headers["content-type"] == "application/zip"
 
+        # Notes trace endpoint + summary verification
+        assert final_job["has_trace"] is True
+        assert final_job["result"]["has_trace"] is True
+        assert final_job["result"]["trace_summary"]["prompt_tokens"] == 310
+        notes_list = client.get(f"/api/sessions/{sid}/notes").json()["notes"]
+        assert len(notes_list) == 1  # Traces stored cleanly outside *.json list glob
+
+        nt_trace = client.get(f"/api/sessions/{sid}/notes/{final_job['result_id']}/trace")
+        assert nt_trace.status_code == 200
+        nt_data = nt_trace.json()
+        assert len(nt_data["steps"]) == 1
+        step0 = nt_data["steps"][0]
+        assert step0["prompt_tokens"] == 310
+        assert step0["completion_tokens"] == 30
+        assert step0["attached_frames"] and step0["attached_frames"][0]["url"].startswith(
+            f"/api/sessions/{sid}/frames/"
+        )
+        # Ensure heavy base64 data URLs are NOT serialized inside trace messages
+        serialized = json.dumps(nt_data)
+        assert "data:image/" not in serialized
+
         # 3. Generate SRT without upfront frames, confirm language + condition_on_previous_text=False + lazy frames
         srt_start = client.post("/api/srt/local", json={"path": str(media), "language": "en"})
         assert srt_start.status_code == 200
@@ -614,6 +653,30 @@ def test_api_phase2_endpoints_lazy_frames_and_whisper_unload(tmp_path: Path):
         )
         assert dl.status_code == 200
         assert "FR 1" in dl.text
+
+        # SRT Translation trace endpoint + summary + list isolation
+        assert tr_done["has_trace"] is True
+        assert tr_done["result"]["has_trace"] is True
+        tr_list = client.get(f"/api/srt/jobs/{srt_job_id}/translations").json()["translations"]
+        assert len(tr_list) == 1
+
+        tr_trace = client.get(
+            f"/api/srt/jobs/{srt_job_id}/translations/{tr_done['result_id']}/trace"
+        )
+        assert tr_trace.status_code == 200
+        tr_data = tr_trace.json()
+        assert len(tr_data["steps"]) == 2
+        assert tr_data["summary"]["prompt_tokens"] == 180 + 240
+        assert tr_data["summary"]["completion_tokens"] == 22 + 45
+        assert tr_data["steps"][0]["attached_frames"][0]["url"].startswith(
+            f"/api/srt/jobs/{srt_job_id}/frames/"
+        )
+        assert "data:image/" not in json.dumps(tr_data)
+
+        # In-memory job trace endpoint also stays accessible
+        job_trace = client.get(f"/api/llm/jobs/{tr_job_id}/trace")
+        assert job_trace.status_code == 200
+        assert job_trace.json()["summary"]["call_count"] == 2
 
 
 def test_srt_translation_thermal_cooldown_and_cancel(tmp_path: Path):
@@ -681,3 +744,74 @@ def test_srt_translation_thermal_cooldown_and_cancel(tmp_path: Path):
             on_progress=_on_prog,
         )
     assert (time.monotonic() - t0) < 2.0
+
+
+def test_llm_trace_recorder_captures_sanitized_prompts_timings_and_errors(tmp_path: Path):
+    cfg = load_settings(tmp_path)
+    calls = {"n": 0}
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "gemma-4-q4",
+                    "choices": [
+                        {
+                            "finish_reason": "stop",
+                            "message": {"content": "<thought>internal</thought>\nClean Answer"},
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 500, "completion_tokens": 12, "total_tokens": 512},
+                    "timings": {"prompt_ms": 120.5, "predicted_ms": 340.2, "predicted_per_second": 35.3},
+                },
+            )
+        return httpx.Response(503, text="Backend overloaded")
+
+    client = OpenAICompatClient(cfg, transport=httpx.MockTransport(handler))
+    recorder = LlmTraceRecorder(kind="notes", target_id="sess_demo", model_id="gemma-4-q4")
+
+    out = client.chat_completion(
+        [
+            {"role": "system", "content": "Be concise."},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Inspect slide:"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}},
+                ],
+            },
+        ],
+        trace=recorder,
+        trace_stage="chunk_1_notes",
+        trace_label="Chunk 1/1 Notes",
+        trace_meta={"frames": [{"alias": "V1", "filename": "f1.jpg", "clock": "00:00:05"}]},
+    )
+    assert out == "Clean Answer"
+
+    with pytest.raises(LlmClientError):
+        client.chat_completion(
+            [{"role": "user", "content": "Trigger 503"}],
+            trace=recorder,
+            trace_stage="chunk_2_notes",
+            trace_label="Chunk 2 Notes",
+        )
+
+    recorder.add_cooldown(1.5, reason="Thermal pause")
+    data = recorder.to_dict()
+    assert data["summary"]["call_count"] == 2
+    assert data["summary"]["error_count"] == 1
+    assert data["summary"]["prompt_tokens"] == 500
+    assert data["summary"]["completion_tokens"] == 12
+    assert data["summary"]["cooldown_ms"] == 1500.0
+    assert data["summary"]["avg_tokens_per_sec"] == 35.3
+
+    step1, step2 = data["steps"]
+    assert step1["status"] == "ok"
+    assert step1["raw_output"] == "<thought>internal</thought>\nClean Answer"
+    assert step1["output"] == "Clean Answer"
+    assert step1["attached_frames"][0]["filename"] == "f1.jpg"
+    assert "data:image/" not in json.dumps(step1)
+    assert step2["status"] == "error"
+    assert "503" in (step2["error"] or "")

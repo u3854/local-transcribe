@@ -57,14 +57,19 @@ const state = {
   },
   llm: {
     activeNotesJobId: null,
+    lastNotesJobId: null,
     notesPollTimer: null,
     currentNote: null,
     savedNotes: [],
     activeTranslateJobId: null,
+    lastTranslateJobId: null,
     translatePollTimer: null,
     currentTranslation: null,
     savedTranslations: [],
     srtJobs: [],
+    activeTrace: null,
+    activeTraceUrl: null,
+    selectedTraceStepIdx: 0,
   },
 };
 
@@ -1575,11 +1580,334 @@ function renderNotesMarkdown(markdown, sessionId) {
   });
 }
 
+function formatDurationMs(ms) {
+  const num = Number(ms || 0);
+  if (!Number.isFinite(num) || num <= 0) return "0s";
+  if (num < 1000) return `${Math.round(num)}ms`;
+  const sec = num / 1000;
+  if (sec < 60) return `${sec.toFixed(1)}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = Math.round(sec % 60);
+  return `${mins}m ${rem}s`;
+}
+
+function formatTraceTelemetryText(summary) {
+  if (!summary || !summary.call_count) return "";
+  const parts = [
+    `${summary.call_count} call${summary.call_count === 1 ? "" : "s"}`,
+    `${(summary.prompt_tokens || 0).toLocaleString()} in / ${(summary.completion_tokens || 0).toLocaleString()} out tok`,
+    `${formatDurationMs(summary.inference_ms)} LLM`,
+  ];
+  if (summary.cooldown_ms > 0) parts.push(`+${formatDurationMs(summary.cooldown_ms)} rest`);
+  if (summary.avg_tokens_per_sec) parts.push(`${summary.avg_tokens_per_sec} tok/s`);
+  return parts.join(" · ");
+}
+
+function renderTraceSummaryBar(el, summary) {
+  el.innerHTML = "";
+  if (!summary || !summary.call_count) {
+    el.hidden = true;
+    return;
+  }
+  const chips = [
+    `${summary.call_count} LLM call${summary.call_count === 1 ? "" : "s"}`,
+    `${(summary.prompt_tokens || 0).toLocaleString()} in / ${(summary.completion_tokens || 0).toLocaleString()} out tok`,
+    `${formatDurationMs(summary.inference_ms)} inference`,
+  ];
+  if (summary.cooldown_ms > 0) chips.push(`+${formatDurationMs(summary.cooldown_ms)} cooldown`);
+  if (summary.avg_tokens_per_sec) chips.push(`${summary.avg_tokens_per_sec} tok/s`);
+  if (summary.retry_count > 0) chips.push(`${summary.retry_count} retry`);
+  if (summary.error_count > 0) chips.push(`${summary.error_count} error`);
+
+  for (const label of chips) {
+    const span = document.createElement("span");
+    span.className = "trace-summary-chip";
+    span.textContent = label;
+    el.appendChild(span);
+  }
+  el.hidden = false;
+}
+
+function extractPromptTextFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return String(content || "");
+  return content
+    .map((part) => {
+      if (!part || typeof part !== "object") return String(part || "");
+      if (part.type === "text") return String(part.text || "");
+      if (part.type === "image_ref") {
+        const alias = part.alias ? `${part.alias} ` : "";
+        const clock = part.clock ? `@ ${part.clock} ` : "";
+        const fname = part.filename || "image";
+        return `[Attached Image ${alias}${clock}— ${fname}]`;
+      }
+      return JSON.stringify(part);
+    })
+    .join("\n\n");
+}
+
+function renderTraceMetricsStrip(summary) {
+  const strip = $("trace-metrics-strip");
+  strip.innerHTML = "";
+  const cards = [
+    { label: "LLM Calls", value: `${summary?.call_count ?? 0}` },
+    { label: "Input Tokens", value: (summary?.prompt_tokens ?? 0).toLocaleString() },
+    { label: "Output Tokens", value: (summary?.completion_tokens ?? 0).toLocaleString() },
+    { label: "Inference Time", value: formatDurationMs(summary?.inference_ms || 0) },
+    { label: "Cooldown Wait", value: formatDurationMs(summary?.cooldown_ms || 0) },
+    { label: "Avg Speed", value: summary?.avg_tokens_per_sec ? `${summary.avg_tokens_per_sec} tok/s` : "—" },
+  ];
+  for (const c of cards) {
+    const card = document.createElement("div");
+    card.className = "trace-metric-card";
+    card.innerHTML = `<span class="trace-metric-label">${escapeHtmlSafe(c.label)}</span><span class="trace-metric-value">${escapeHtmlSafe(c.value)}</span>`;
+    strip.appendChild(card);
+  }
+}
+
+function makeTraceCodeBlock(title, text, { rawText = null } = {}) {
+  const wrap = document.createElement("div");
+  wrap.className = "trace-block";
+
+  const head = document.createElement("div");
+  head.className = "trace-block-head";
+  const titleSpan = document.createElement("span");
+  titleSpan.textContent = title;
+  head.appendChild(titleSpan);
+
+  const actions = document.createElement("div");
+  actions.className = "row-gap";
+  let showingRaw = false;
+
+  const pre = document.createElement("pre");
+  pre.className = "trace-pre";
+  pre.textContent = text || "(empty)";
+
+  if (rawText && rawText.trim() && rawText.trim() !== (text || "").trim()) {
+    const rawBtn = document.createElement("button");
+    rawBtn.type = "button";
+    rawBtn.className = "btn btn-ghost btn-sm";
+    rawBtn.textContent = "Show Raw";
+    rawBtn.addEventListener("click", () => {
+      showingRaw = !showingRaw;
+      rawBtn.textContent = showingRaw ? "Show Cleaned" : "Show Raw";
+      pre.textContent = (showingRaw ? rawText : text) || "(empty)";
+    });
+    actions.appendChild(rawBtn);
+  }
+
+  const copyBtn = document.createElement("button");
+  copyBtn.type = "button";
+  copyBtn.className = "btn btn-ghost btn-sm";
+  copyBtn.textContent = "Copy";
+  copyBtn.addEventListener("click", () => {
+    copyStringToClipboard(pre.textContent, `${title} copied`);
+  });
+  actions.appendChild(copyBtn);
+
+  head.appendChild(actions);
+  wrap.appendChild(head);
+  wrap.appendChild(pre);
+  return wrap;
+}
+
+function renderTraceStepDetail(step) {
+  const detail = $("trace-step-detail");
+  detail.innerHTML = "";
+  if (!step) {
+    detail.innerHTML = '<p class="muted small">No steps recorded yet.</p>';
+    return;
+  }
+
+  const head = document.createElement("div");
+  head.className = "row-between";
+  const hTitle = document.createElement("strong");
+  hTitle.textContent = `#${step.step_index} · ${step.label || step.stage}`;
+  head.appendChild(hTitle);
+
+  const statusTag = document.createElement("span");
+  const isRetry = String(step.stage || "").includes("retry");
+  statusTag.className = `trace-status-dot${step.status === "error" ? " error" : isRetry ? " retry" : ""}`;
+  statusTag.textContent = step.status === "error" ? "error" : isRetry ? "retry" : "ok";
+  head.appendChild(statusTag);
+  detail.appendChild(head);
+
+  const metaRow = document.createElement("div");
+  metaRow.className = "trace-detail-meta";
+  const badges = [
+    `Latency: ${formatDurationMs(step.latency_ms)}`,
+    `Tokens: ${(step.prompt_tokens ?? "—")} in / ${(step.completion_tokens ?? "—")} out`,
+    `Temp: ${step.temperature}`,
+    `Reasoning: ${step.reasoning_effort || "default"}`,
+  ];
+  if (step.finish_reason) badges.push(`Stop: ${step.finish_reason}`);
+  if (step.response_format_type) badges.push(`Format: ${step.response_format_type}`);
+  if (step.timings?.prompt_per_second) badges.push(`Prompt: ${step.timings.prompt_per_second} tok/s`);
+  if (step.timings?.predicted_per_second) badges.push(`Gen: ${step.timings.predicted_per_second} tok/s`);
+
+  for (const b of badges) {
+    const chip = document.createElement("span");
+    chip.className = "trace-summary-chip";
+    chip.textContent = b;
+    metaRow.appendChild(chip);
+  }
+  detail.appendChild(metaRow);
+
+  if (step.error) {
+    const errDiv = document.createElement("div");
+    errDiv.className = "trace-error-banner";
+    errDiv.textContent = step.error;
+    detail.appendChild(errDiv);
+  }
+
+  const frames = step.attached_frames || [];
+  if (frames.length > 0) {
+    const frameSection = document.createElement("div");
+    frameSection.className = "trace-frames-row";
+    for (const f of frames) {
+      if (!f.url) continue;
+      const card = document.createElement("div");
+      card.className = "trace-frame-thumb";
+      const img = document.createElement("img");
+      img.src = f.url;
+      img.alt = f.filename || "Frame";
+      const cap = document.createElement("span");
+      cap.textContent = `${f.alias ? `${f.alias} · ` : ""}${f.clock || f.filename}`;
+      card.appendChild(img);
+      card.appendChild(cap);
+      card.addEventListener("click", () => {
+        $("lightbox-img").src = f.url;
+        $("lightbox-caption").textContent = `${f.alias ? `${f.alias} · ` : ""}${f.clock || ""} (${f.filename})`;
+        $("frame-lightbox").hidden = false;
+      });
+      frameSection.appendChild(card);
+    }
+    if (frameSection.childElementCount > 0) {
+      detail.appendChild(frameSection);
+    }
+  }
+
+  const msgs = step.messages || [];
+  const systemMsgs = msgs.filter((m) => m.role === "system");
+  const convoMsgs = msgs.filter((m) => m.role !== "system");
+
+  if (step.output !== undefined || step.raw_output !== undefined) {
+    detail.appendChild(
+      makeTraceCodeBlock("Assistant Output", step.output || "", { rawText: step.raw_output || null })
+    );
+  }
+
+  if (convoMsgs.length > 0) {
+    const userFormatted = convoMsgs
+      .map((m) => {
+        const body = extractPromptTextFromContent(m.content);
+        return convoMsgs.length > 1 ? `[${String(m.role || "user").toUpperCase()}]\n${body}` : body;
+      })
+      .join("\n\n---\n\n");
+    detail.appendChild(
+      makeTraceCodeBlock(convoMsgs.length > 1 ? "Conversation Prompt (incl. retries)" : "User Prompt", userFormatted)
+    );
+  }
+
+  if (systemMsgs.length > 0) {
+    const sysText = systemMsgs.map((m) => extractPromptTextFromContent(m.content)).join("\n\n");
+    detail.appendChild(makeTraceCodeBlock("System Prompt", sysText));
+  }
+}
+
+function renderTraceModalData(trace) {
+  state.llm.activeTrace = trace;
+  $("trace-model-pill").textContent = trace.model_id || "local-model";
+  renderTraceMetricsStrip(trace.summary || {});
+
+  const list = $("trace-steps-list");
+  list.innerHTML = "";
+  const steps = trace.steps || [];
+  if (steps.length === 0) {
+    list.innerHTML = '<div class="muted small" style="padding:8px;">No LLM calls recorded yet.</div>';
+    renderTraceStepDetail(null);
+    return;
+  }
+
+  if (state.llm.selectedTraceStepIdx >= steps.length) {
+    state.llm.selectedTraceStepIdx = 0;
+  }
+
+  steps.forEach((step, idx) => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = `trace-step-btn${idx === state.llm.selectedTraceStepIdx ? " active" : ""}`;
+    const isRetry = String(step.stage || "").includes("retry");
+    const statusCls = step.status === "error" ? " error" : isRetry ? " retry" : "";
+    const statusLabel = step.status === "error" ? "err" : isRetry ? "retry" : "ok";
+    const tokText =
+      step.prompt_tokens != null || step.completion_tokens != null
+        ? `${step.prompt_tokens ?? "?"} → ${step.completion_tokens ?? "?"} tok`
+        : "no tok info";
+    const visionTag = step.use_vision ? " · VLM" : "";
+
+    btn.innerHTML = `
+      <div class="trace-step-btn-top">
+        <span>${step.step_index}. ${escapeHtmlSafe(step.label || step.stage)}</span>
+        <span class="trace-status-dot${statusCls}">${statusLabel}</span>
+      </div>
+      <div class="trace-step-btn-meta">
+        <span>${escapeHtmlSafe(tokText)}${visionTag}</span>
+        <span>${escapeHtmlSafe(formatDurationMs(step.latency_ms))}</span>
+      </div>
+    `;
+    btn.addEventListener("click", () => {
+      state.llm.selectedTraceStepIdx = idx;
+      list.querySelectorAll(".trace-step-btn").forEach((b, bIdx) => {
+        b.classList.toggle("active", bIdx === idx);
+      });
+      renderTraceStepDetail(step);
+    });
+    list.appendChild(btn);
+  });
+
+  renderTraceStepDetail(steps[state.llm.selectedTraceStepIdx]);
+}
+
+async function openTraceInspector({ url, title = "LLM Process Trace", liveRefresh = false }) {
+  try {
+    const res = await fetch(url);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.detail || "Trace not available");
+    }
+    const trace = await res.json();
+    state.llm.activeTraceUrl = url;
+    state.llm.selectedTraceStepIdx = 0;
+    $("trace-modal-title").textContent = title;
+    $("trace-refresh-btn").hidden = !liveRefresh;
+    renderTraceModalData(trace);
+    $("trace-modal").hidden = false;
+  } catch (err) {
+    showToast(err.message, true);
+  }
+}
+
+function downloadActiveTraceJson() {
+  const trace = state.llm.activeTrace;
+  if (!trace) return;
+  const slug = `${trace.kind || "llm"}_${trace.result_id || trace.job_id || "trace"}`.replace(/[^a-zA-Z0-9_-]+/g, "_");
+  const blob = new Blob([JSON.stringify(trace, null, 2)], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${slug}_trace.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
 function displayNoteResult(note) {
   state.llm.currentNote = note;
   const imgs = (note.referenced_frames || []).length;
   $("notes-meta-label").textContent = `${note.preset} · ${note.chunk_count} chunk(s) · ${imgs} image(s) linked`;
   $("export-notes-btn").textContent = imgs > 0 ? "Export (.zip + images)" : "Export (.md)";
+  $("view-notes-trace-btn").hidden = !note.has_trace;
+  renderTraceSummaryBar($("notes-trace-summary-bar"), note.trace_summary);
   renderNotesMarkdown(note.markdown || "", note.session_id);
   $("notes-result-box").hidden = false;
 }
@@ -1602,6 +1930,9 @@ async function startNotesGeneration() {
   $("generate-notes-btn").disabled = true;
   $("cancel-notes-btn").hidden = false;
   $("notes-progress-box").hidden = false;
+  $("notes-live-trace-btn").hidden = true;
+  $("notes-progress-telemetry").hidden = true;
+  $("notes-progress-telemetry").textContent = "";
   $("notes-status-text").textContent = "Starting notes job...";
   $("notes-progress-pct").textContent = "0%";
   $("notes-progress-fill").style.width = "0%";
@@ -1614,6 +1945,7 @@ async function startNotesGeneration() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Could not start notes job");
+    state.llm.lastNotesJobId = data.job_id;
     pollNotesJob(data.job_id, sid);
   } catch (err) {
     $("generate-notes-btn").disabled = false;
@@ -1635,6 +1967,10 @@ function pollNotesJob(llmJobId, sessionId) {
       $("notes-status-text").textContent = job.message || job.status;
       $("notes-progress-pct").textContent = `${pct}%`;
       $("notes-progress-fill").style.width = `${pct}%`;
+      const tel = formatTraceTelemetryText(job.trace_summary);
+      $("notes-progress-telemetry").textContent = tel;
+      $("notes-progress-telemetry").hidden = !tel;
+      $("notes-live-trace-btn").hidden = !(job.has_trace && job.trace_summary?.call_count > 0);
 
       if (job.status === "done") {
         clearInterval(state.llm.notesPollTimer);
@@ -1705,6 +2041,8 @@ async function refreshSrtTranslations(jobId) {
 function displayTranslationResult(tr) {
   state.llm.currentTranslation = tr;
   $("srt-translated-meta").textContent = `${tr.target_language} · ${tr.cue_count} cues · ${tr.used_frame_count || 0} frame(s)${tr.fallback_cues ? ` · ${tr.fallback_cues} fallback` : ""}`;
+  $("view-translate-trace-btn").hidden = !tr.has_trace;
+  renderTraceSummaryBar($("translate-trace-summary-bar"), tr.trace_summary);
   $("srt-translated-text").value = tr.srt_text || "";
   $("srt-translated-box").hidden = false;
 }
@@ -1731,6 +2069,9 @@ async function startSrtTranslation() {
   $("start-translate-srt-btn").disabled = true;
   $("cancel-translate-srt-btn").hidden = false;
   $("translate-progress-box").hidden = false;
+  $("translate-live-trace-btn").hidden = true;
+  $("translate-progress-telemetry").hidden = true;
+  $("translate-progress-telemetry").textContent = "";
   $("translate-status-text").textContent = "Starting SRT translation...";
   $("translate-progress-pct").textContent = "0%";
   $("translate-progress-fill").style.width = "0%";
@@ -1743,6 +2084,7 @@ async function startSrtTranslation() {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Could not start SRT translation");
+    state.llm.lastTranslateJobId = data.job_id;
     pollTranslateJob(data.job_id, jobId);
   } catch (err) {
     $("start-translate-srt-btn").disabled = false;
@@ -1764,6 +2106,10 @@ function pollTranslateJob(llmJobId, srtJobId) {
       $("translate-status-text").textContent = job.message || job.status;
       $("translate-progress-pct").textContent = `${pct}%`;
       $("translate-progress-fill").style.width = `${pct}%`;
+      const tel = formatTraceTelemetryText(job.trace_summary);
+      $("translate-progress-telemetry").textContent = tel;
+      $("translate-progress-telemetry").hidden = !tel;
+      $("translate-live-trace-btn").hidden = !(job.has_trace && job.trace_summary?.call_count > 0);
 
       if (job.status === "done") {
         clearInterval(state.llm.translatePollTimer);
@@ -2025,6 +2371,23 @@ function bindEvents() {
     if (!note) return;
     window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export`;
   });
+  $("view-notes-trace-btn").addEventListener("click", () => {
+    const note = state.llm.currentNote;
+    if (!note?.has_trace) return;
+    openTraceInspector({
+      url: `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/trace`,
+      title: `LLM Trace · Notes (${note.preset})`,
+    });
+  });
+  $("notes-live-trace-btn").addEventListener("click", () => {
+    const jid = state.llm.activeNotesJobId || state.llm.lastNotesJobId;
+    if (!jid) return;
+    openTraceInspector({
+      url: `/api/llm/jobs/${encodeURIComponent(jid)}/trace`,
+      title: "LLM Trace · Live Notes Run",
+      liveRefresh: true,
+    });
+  });
 
   // Phase 2 SRT Translation events
   $("srt-job-select").addEventListener("change", async () => {
@@ -2060,6 +2423,41 @@ function bindEvents() {
       window.location.href = `/api/srt/jobs/${encodeURIComponent(tr.job_id)}/translations/${encodeURIComponent(tr.trans_id)}/download`;
     }
   });
+  $("view-translate-trace-btn").addEventListener("click", () => {
+    const tr = state.llm.currentTranslation;
+    if (!tr?.has_trace) return;
+    openTraceInspector({
+      url: `/api/srt/jobs/${encodeURIComponent(tr.job_id)}/translations/${encodeURIComponent(tr.trans_id)}/trace`,
+      title: `LLM Trace · ${tr.target_language} Translation`,
+    });
+  });
+  $("translate-live-trace-btn").addEventListener("click", () => {
+    const jid = state.llm.activeTranslateJobId || state.llm.lastTranslateJobId;
+    if (!jid) return;
+    openTraceInspector({
+      url: `/api/llm/jobs/${encodeURIComponent(jid)}/trace`,
+      title: "LLM Trace · Live Translation Run",
+      liveRefresh: true,
+    });
+  });
+
+  // Trace modal controls
+  $("trace-close-btn").addEventListener("click", () => {
+    $("trace-modal").hidden = true;
+  });
+  $("trace-backdrop").addEventListener("click", () => {
+    $("trace-modal").hidden = true;
+  });
+  $("trace-download-btn").addEventListener("click", downloadActiveTraceJson);
+  $("trace-refresh-btn").addEventListener("click", async () => {
+    if (!state.llm.activeTraceUrl) return;
+    try {
+      const res = await fetch(state.llm.activeTraceUrl);
+      if (res.ok) renderTraceModalData(await res.json());
+    } catch {
+      // Ignore refresh failure
+    }
+  });
 
   // Global keyboard shortcuts (disabled while typing in inputs/textareas/selects)
   window.addEventListener("keydown", (event) => {
@@ -2087,6 +2485,8 @@ function bindEvents() {
       toggleVisualRecording();
     } else if (event.key === "Escape" && !$("frame-lightbox").hidden) {
       $("frame-lightbox").hidden = true;
+    } else if (event.key === "Escape" && !$("trace-modal").hidden) {
+      $("trace-modal").hidden = true;
     }
   });
 }

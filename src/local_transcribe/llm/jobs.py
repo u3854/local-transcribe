@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from local_transcribe.config import Settings
-from local_transcribe.llm.client import OpenAICompatClient
+from local_transcribe.llm.client import LlmTraceRecorder, OpenAICompatClient
 from local_transcribe.llm.notes import PipelineCancelled, run_notes_pipeline
 from local_transcribe.llm.translate import (
     SrtTranslationCancelled,
@@ -37,8 +37,25 @@ class LlmJob:
         default_factory=lambda: datetime.now().isoformat(timespec="seconds")
     )
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    trace_recorder: LlmTraceRecorder | None = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
+        trace_summary = (
+            self.trace_recorder.summary()
+            if self.trace_recorder is not None
+            else (
+                self.result_payload.get("trace_summary")
+                if isinstance(self.result_payload, dict)
+                else None
+            )
+        )
+        has_trace = bool(
+            (self.trace_recorder is not None and self.trace_recorder.record_prompts)
+            or (
+                isinstance(self.result_payload, dict)
+                and self.result_payload.get("has_trace")
+            )
+        )
         return {
             "job_id": self.job_id,
             "kind": self.kind,
@@ -50,6 +67,8 @@ class LlmJob:
             "message": self.message,
             "result_id": self.result_id,
             "result": self.result_payload,
+            "has_trace": has_trace,
+            "trace_summary": trace_summary,
             "error": self.error,
             "created_at": self.created_at,
         }
@@ -79,6 +98,18 @@ class LlmJobManager:
     def get_job(self, llm_job_id: str) -> LlmJob | None:
         with self._lock:
             return self._jobs.get(llm_job_id)
+
+    def get_job_trace(self, llm_job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            job = self._jobs.get(llm_job_id)
+        if job is None or job.trace_recorder is None:
+            return None
+        payload = job.trace_recorder.to_dict()
+        payload["job_id"] = job.job_id
+        payload["status"] = job.status
+        if job.result_id:
+            payload["result_id"] = job.result_id
+        return payload
 
     def cancel_job(self, llm_job_id: str) -> LlmJob | None:
         with self._lock:
@@ -206,6 +237,14 @@ class LlmJobManager:
                 frames = self.cache.list_session_frames(session_id)
                 frames_dir = self.settings.sessions_dir / Path(session_id).name / "frames"
 
+                trace_recorder = LlmTraceRecorder(
+                    kind="notes",
+                    target_id=session_id,
+                    model_id=self.settings.llm_model,
+                    record_prompts=self.settings.llm_save_trace,
+                )
+                job.trace_recorder = trace_recorder
+
                 def on_progress(frac: float, done: int, total: int, msg: str) -> None:
                     job.progress = frac
                     job.completed_steps = done
@@ -228,8 +267,10 @@ class LlmJobManager:
                     cooldown_sec=cooldown_sec,
                     cancel_event=job.cancel_event,
                     on_progress=on_progress,
+                    trace_recorder=trace_recorder,
                 )
 
+                trace_summary = trace_recorder.summary()
                 saved = self.cache.save_session_note(
                     session_id,
                     preset=preset,
@@ -242,6 +283,8 @@ class LlmJobManager:
                     chunk_count=result.chunk_count,
                     model_id=self.settings.llm_model,
                     session_title=str(session.get("created_at") or session_id),
+                    trace_summary=trace_summary,
+                    trace_data=trace_recorder.to_dict() if self.settings.llm_save_trace else None,
                 )
                 job.result_id = saved["note_id"]
                 job.result_payload = saved
@@ -303,6 +346,14 @@ class LlmJobManager:
                     job.total_steps = total
                     job.message = msg
 
+                trace_recorder = LlmTraceRecorder(
+                    kind="translate",
+                    target_id=srt_job_id,
+                    model_id=self.settings.llm_model,
+                    record_prompts=self.settings.llm_save_trace,
+                )
+                job.trace_recorder = trace_recorder
+
                 result = run_srt_translation_pipeline(
                     self.client,
                     self.settings,
@@ -319,8 +370,10 @@ class LlmJobManager:
                     cooldown_sec=cooldown_sec,
                     cancel_event=job.cancel_event,
                     on_progress=on_progress,
+                    trace_recorder=trace_recorder,
                 )
 
+                trace_summary = trace_recorder.summary()
                 saved = self.cache.save_srt_translation(
                     srt_job_id,
                     target_language=result.target_language,
@@ -331,6 +384,8 @@ class LlmJobManager:
                     fallback_cues=result.fallback_cues,
                     bilingual=bilingual,
                     model_id=self.settings.llm_model,
+                    trace_summary=trace_summary,
+                    trace_data=trace_recorder.to_dict() if self.settings.llm_save_trace else None,
                 )
                 job.result_id = saved["trans_id"]
                 job.result_payload = saved

@@ -16,6 +16,7 @@ from local_transcribe.llm.chunker import (
     format_segment_line,
 )
 from local_transcribe.llm.client import (
+    LlmTraceRecorder,
     OpenAICompatClient,
     cooperative_cooldown,
     encode_image_data_url,
@@ -71,6 +72,7 @@ class NotesPipelineResult:
     referenced_frames: list[str] = field(default_factory=list)
     chunk_summaries: list[str] = field(default_factory=list)
     consolidated: bool = False
+    trace_summary: dict[str, Any] | None = None
 
 
 def resolve_instruction(preset: str, custom_instruction: str) -> str:
@@ -134,7 +136,7 @@ def _build_chunk_messages(
     include_visuals: bool,
     embed_images: bool,
     settings: Settings,
-) -> tuple[list[dict[str, Any]], bool]:
+) -> tuple[list[dict[str, Any]], bool, list[dict[str, Any]]]:
     """Build chronological OpenAI chat messages for a single chunk."""
     has_attached_images = bool(
         include_visuals
@@ -181,6 +183,7 @@ def _build_chunk_messages(
     content_parts: list[dict[str, Any]] = []
     text_buffer: list[str] = ["\n".join(header_lines)]
     actually_used_images = False
+    attached_frames_meta: list[dict[str, Any]] = []
 
     def _flush_text() -> None:
         nonlocal text_buffer
@@ -210,6 +213,15 @@ def _build_chunk_messages(
                 jpeg_quality=settings.visual_jpeg_quality,
             )
             content_parts.append({"type": "image_url", "image_url": {"url": data_url}})
+            attached_frames_meta.append(
+                {
+                    "alias": alias or "",
+                    "filename": ev.frame.filename,
+                    "timestamp_ms": ev.frame.timestamp_ms,
+                    "clock": clock,
+                    "trigger": ev.frame.trigger,
+                }
+            )
             actually_used_images = True
 
     _flush_text()
@@ -222,6 +234,7 @@ def _build_chunk_messages(
                 {"role": "user", "content": plain_text},
             ],
             False,
+            [],
         )
 
     return (
@@ -230,6 +243,7 @@ def _build_chunk_messages(
             {"role": "user", "content": content_parts},
         ],
         True,
+        attached_frames_meta,
     )
 
 
@@ -239,6 +253,9 @@ def _summarize_for_carryover(
     *,
     prior_summary: str,
     reasoning_effort: str,
+    trace_recorder: LlmTraceRecorder | None = None,
+    chunk_index: int = 1,
+    total_chunks: int = 1,
 ) -> str:
     """Compress the newly generated chunk note into a tight 2-3 line carryover context brief."""
     system_msg = (
@@ -259,6 +276,9 @@ def _summarize_for_carryover(
         max_tokens=180,
         reasoning_effort=reasoning_effort,
         use_vision=False,
+        trace=trace_recorder,
+        trace_stage=f"chunk_{chunk_index}_carryover",
+        trace_label=f"Chunk {chunk_index}/{total_chunks} Carryover",
     ).strip()
 
 
@@ -273,6 +293,7 @@ def _consolidate_notes_budget_safe(
     reasoning_effort: str,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[str], None] | None = None,
+    trace_recorder: LlmTraceRecorder | None = None,
 ) -> tuple[str, list[str]]:
     """Consolidate section notes into one cohesive document, using tree-reduce if over context."""
     single_budget = max(
@@ -280,7 +301,7 @@ def _consolidate_notes_budget_safe(
         settings.llm_context_tokens - settings.llm_reserved_output_tokens - 900,
     )
 
-    def _merge_pass(items: list[str], *, final_pass: bool) -> str:
+    def _merge_pass(items: list[str], *, final_pass: bool, pass_label: str) -> str:
         joined = "\n\n---\n\n".join(
             f"[Section {idx}]\n{txt}" for idx, txt in enumerate(items, start=1)
         )
@@ -310,6 +331,9 @@ def _consolidate_notes_budget_safe(
             max_tokens=settings.llm_reserved_output_tokens,
             reasoning_effort=reasoning_effort,
             use_vision=False,
+            trace=trace_recorder,
+            trace_stage="consolidate_final" if final_pass else "consolidate_reduce",
+            trace_label=pass_label,
         ).strip()
 
     working = list(section_notes)
@@ -344,18 +368,28 @@ def _consolidate_notes_budget_safe(
             grouped = [working[i : i + 2] for i in range(0, len(working), 2)]
 
         next_working: list[str] = []
-        for grp in grouped:
+        for g_idx, grp in enumerate(grouped, start=1):
             if cancel_event and cancel_event.is_set():
                 raise PipelineCancelled("Notes job cancelled by user.")
             if len(grp) == 1:
                 next_working.append(grp[0])
             else:
-                next_working.append(_merge_pass(grp, final_pass=False))
+                next_working.append(
+                    _merge_pass(
+                        grp,
+                        final_pass=False,
+                        pass_label=f"Tree-Reduce Round {round_num}.{g_idx}",
+                    )
+                )
         working = next_working
 
     if cancel_event and cancel_event.is_set():
         raise PipelineCancelled("Notes job cancelled by user.")
-    merged_raw = _merge_pass(working, final_pass=True) if len(working) > 1 else working[0]
+    merged_raw = (
+        _merge_pass(working, final_pass=True, pass_label="Final Consolidation")
+        if len(working) > 1
+        else working[0]
+    )
     cleaned, referenced = resolve_visual_markers(
         merged_raw, valid_frame_map, embed_images=embed_images
     )
@@ -379,6 +413,7 @@ def run_notes_pipeline(
     cooldown_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     on_progress: Callable[[float, int, int, str], None] | None = None,
+    trace_recorder: LlmTraceRecorder | None = None,
 ) -> NotesPipelineResult:
     """Generate grounded Markdown notes sequentially across budgeted chronological chunks."""
     if not segments:
@@ -435,7 +470,7 @@ def run_notes_pipeline(
             raise PipelineCancelled("Notes job cancelled by user.")
 
         _report(f"Writing notes for chunk {chunk.chunk_index}/{total_chunks}...")
-        messages, used_vision = _build_chunk_messages(
+        messages, used_vision, attached_frames_meta = _build_chunk_messages(
             chunk,
             total_chunks=total_chunks,
             instruction=instruction,
@@ -451,6 +486,10 @@ def run_notes_pipeline(
             max_tokens=settings.llm_reserved_output_tokens,
             reasoning_effort=effort,
             use_vision=used_vision,
+            trace=trace_recorder,
+            trace_stage=f"chunk_{chunk.chunk_index}_notes",
+            trace_label=f"Chunk {chunk.chunk_index}/{total_chunks} Notes",
+            trace_meta={"frames": attached_frames_meta},
         )
 
         alias_map = {fa.alias: fa.frame for fa in chunk.frame_aliases}
@@ -473,6 +512,9 @@ def run_notes_pipeline(
                 resolved_note,
                 prior_summary=prior_summary,
                 reasoning_effort=effort,
+                trace_recorder=trace_recorder,
+                chunk_index=chunk.chunk_index,
+                total_chunks=total_chunks,
             )
             chunk_summaries.append(prior_summary)
             completed_steps += 1
@@ -491,6 +533,11 @@ def run_notes_pipeline(
                 )
                 if not ok:
                     raise PipelineCancelled("Notes job cancelled by user.")
+                if trace_recorder is not None:
+                    trace_recorder.add_cooldown(
+                        eff_cooldown_sec,
+                        reason=f"After chunk {chunk.chunk_index}/{total_chunks}",
+                    )
 
     did_consolidate = False
     if consolidate and total_chunks > 1:
@@ -505,6 +552,7 @@ def run_notes_pipeline(
             reasoning_effort=effort,
             cancel_event=cancel_event,
             on_progress=lambda m: _report(m),
+            trace_recorder=trace_recorder,
         )
         all_referenced = final_refs
         did_consolidate = True
@@ -524,4 +572,5 @@ def run_notes_pipeline(
         referenced_frames=all_referenced,
         chunk_summaries=chunk_summaries,
         consolidated=did_consolidate,
+        trace_summary=trace_recorder.summary() if trace_recorder is not None else None,
     )

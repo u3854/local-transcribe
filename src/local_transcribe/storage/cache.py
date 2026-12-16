@@ -384,6 +384,8 @@ class CacheManager:
         chunk_count: int,
         model_id: str,
         session_title: str = "",
+        trace_summary: dict[str, Any] | None = None,
+        trace_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Persist generated Markdown notes and metadata inside `./.cache/sessions/<id>/notes/`."""
         session_dir = self._session_dir(session_id)
@@ -396,6 +398,17 @@ class CacheManager:
         note_id = f"note_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         md_path = notes_dir / f"{note_id}.md"
         md_path.write_text(markdown, encoding="utf-8")
+
+        has_trace = trace_data is not None
+        if has_trace:
+            traces_dir = notes_dir / "traces"
+            traces_dir.mkdir(parents=True, exist_ok=True)
+            trace_payload = dict(trace_data or {})
+            trace_payload.setdefault("result_id", note_id)
+            trace_payload.setdefault("session_id", Path(session_id).name)
+            (traces_dir / f"{note_id}.json").write_text(
+                json.dumps(trace_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
 
         record = {
             "note_id": note_id,
@@ -410,6 +423,8 @@ class CacheManager:
             "chunk_count": chunk_count,
             "referenced_frames": list(referenced_frames),
             "model_id": model_id,
+            "has_trace": has_trace,
+            "trace_summary": trace_summary,
             "markdown": markdown,
         }
         (notes_dir / f"{note_id}.json").write_text(
@@ -441,6 +456,14 @@ class CacheManager:
             raise FileNotFoundError(f"Note not found: {note_id}")
         return json.loads(note_path.read_text(encoding="utf-8"))
 
+    def get_session_note_trace(self, session_id: str, note_id: str) -> dict[str, Any]:
+        """Load stored LLM process trace for one saved session note."""
+        session_dir = self._session_dir(session_id)
+        trace_path = session_dir / "notes" / "traces" / f"{Path(note_id).name}.json"
+        if not trace_path.is_file():
+            raise FileNotFoundError(f"Trace not found for note: {note_id}")
+        return json.loads(trace_path.read_text(encoding="utf-8"))
+
     def export_session_note_zip(self, session_id: str, note_id: str) -> bytes:
         """Bundle `<session_id>_notes.md` with referenced `frames/*.jpg` inside a zip."""
         note = self.get_session_note(session_id, note_id)
@@ -468,6 +491,8 @@ class CacheManager:
         fallback_cues: int,
         bilingual: bool,
         model_id: str,
+        trace_summary: dict[str, Any] | None = None,
+        trace_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Save translated SubRip output and metadata under `./.cache/jobs/<job_id>/translations/`."""
         job_dir = self.settings.jobs_dir / Path(job_id).name
@@ -484,6 +509,17 @@ class CacheManager:
         srt_path = trans_dir / f"{trans_id}.srt"
         srt_path.write_text(srt_text, encoding="utf-8")
 
+        has_trace = trace_data is not None
+        if has_trace:
+            traces_dir = trans_dir / "traces"
+            traces_dir.mkdir(parents=True, exist_ok=True)
+            trace_payload = dict(trace_data or {})
+            trace_payload.setdefault("result_id", trans_id)
+            trace_payload.setdefault("job_id", Path(job_id).name)
+            (traces_dir / f"{trans_id}.json").write_text(
+                json.dumps(trace_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
         record = {
             "trans_id": trans_id,
             "job_id": Path(job_id).name,
@@ -495,6 +531,8 @@ class CacheManager:
             "fallback_cues": fallback_cues,
             "bilingual": bilingual,
             "model_id": model_id,
+            "has_trace": has_trace,
+            "trace_summary": trace_summary,
             "srt_text": srt_text,
         }
         (trans_dir / f"{trans_id}.json").write_text(
@@ -527,6 +565,19 @@ class CacheManager:
         if meta_path.is_file():
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
         return srt_path, meta
+
+    def get_srt_translation_trace(self, job_id: str, trans_id: str) -> dict[str, Any]:
+        """Load stored LLM process trace for one translated SRT output."""
+        trace_path = (
+            self.settings.jobs_dir
+            / Path(job_id).name
+            / "translations"
+            / "traces"
+            / f"{Path(trans_id).name}.json"
+        )
+        if not trace_path.is_file():
+            raise FileNotFoundError(f"Trace not found for translation: {trans_id}")
+        return json.loads(trace_path.read_text(encoding="utf-8"))
 
     def _session_dir(self, session_id: str) -> Path:
         safe_id = Path(session_id).name

@@ -311,21 +311,27 @@
             <div id="notes-progress-box" class="progress-box" hidden>
               <div class="row-between">
                 <span id="notes-status-text">Queued...</span>
-                <span id="notes-progress-pct" class="mono">0%</span>
+                <div class="row-gap">
+                  <button id="notes-live-trace-btn" class="btn btn-ghost btn-sm" type="button" hidden>Inspect Trace</button>
+                  <span id="notes-progress-pct" class="mono">0%</span>
+                </div>
               </div>
               <div class="progress-track">
                 <div id="notes-progress-fill" class="progress-fill"></div>
               </div>
+              <div id="notes-progress-telemetry" class="muted small mono trace-live-telemetry" hidden></div>
             </div>
 
             <div id="notes-result-box" class="notes-result-box" hidden>
               <div class="row-between notes-result-bar">
                 <span id="notes-meta-label" class="muted small"></span>
                 <div class="row-gap">
+                  <button id="view-notes-trace-btn" class="btn btn-secondary btn-sm" type="button" hidden>Inspect Trace</button>
                   <button id="copy-notes-btn" class="btn btn-secondary btn-sm" type="button">Copy MD</button>
                   <button id="export-notes-btn" class="btn btn-primary btn-sm" type="button">Export (.md / .zip)</button>
                 </div>
               </div>
+              <div id="notes-trace-summary-bar" class="trace-summary-strip" hidden></div>
               <div id="notes-rendered" class="notes-rendered"></div>
             </div>
           </section>
@@ -464,21 +470,27 @@
             <div id="translate-progress-box" class="progress-box" hidden>
               <div class="row-between">
                 <span id="translate-status-text">Queued...</span>
-                <span id="translate-progress-pct" class="mono">0%</span>
+                <div class="row-gap">
+                  <button id="translate-live-trace-btn" class="btn btn-ghost btn-sm" type="button" hidden>Inspect Trace</button>
+                  <span id="translate-progress-pct" class="mono">0%</span>
+                </div>
               </div>
               <div class="progress-track">
                 <div id="translate-progress-fill" class="progress-fill"></div>
               </div>
+              <div id="translate-progress-telemetry" class="muted small mono trace-live-telemetry" hidden></div>
             </div>
 
             <div id="srt-translated-box" class="notes-result-box" hidden>
               <div class="row-between notes-result-bar">
                 <span id="srt-translated-meta" class="muted small"></span>
                 <div class="row-gap">
+                  <button id="view-translate-trace-btn" class="btn btn-secondary btn-sm" type="button" hidden>Inspect Trace</button>
                   <button id="copy-translated-srt-btn" class="btn btn-secondary btn-sm" type="button">Copy Translated SRT</button>
                   <button id="download-translated-srt-btn" class="btn btn-primary btn-sm" type="button">Download Translated .srt</button>
                 </div>
               </div>
+              <div id="translate-trace-summary-bar" class="trace-summary-strip" hidden></div>
               <textarea id="srt-translated-text" class="srt-textarea srt-translated-textarea" readonly placeholder="Translated .srt will appear here..."></textarea>
             </div>
           </section>
@@ -493,6 +505,32 @@
         </section>
       </div>
     </main>
+  </div>
+
+  <div id="trace-modal" class="trace-modal" hidden>
+    <div class="lightbox-backdrop" id="trace-backdrop"></div>
+    <div class="trace-dialog card">
+      <div class="row-between trace-dialog-head">
+        <div class="row-gap">
+          <strong id="trace-modal-title">LLM Process Trace</strong>
+          <span id="trace-model-pill" class="pill pill-muted mono"></span>
+        </div>
+        <div class="row-gap">
+          <button id="trace-refresh-btn" class="btn btn-ghost btn-sm" type="button" hidden>Refresh</button>
+          <button id="trace-download-btn" class="btn btn-secondary btn-sm" type="button">Download JSON</button>
+          <button id="trace-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+        </div>
+      </div>
+
+      <div id="trace-metrics-strip" class="trace-metrics-grid"></div>
+
+      <div class="trace-body-grid">
+        <aside id="trace-steps-list" class="trace-steps-list"></aside>
+        <div id="trace-step-detail" class="trace-step-detail">
+          <p class="muted small">Select a step on the left to inspect its prompts, token usage, latency, and output.</p>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div id="frame-lightbox" class="lightbox" hidden>
