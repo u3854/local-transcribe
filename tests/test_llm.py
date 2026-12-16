@@ -934,9 +934,12 @@ def test_notes_single_file_html_export_with_base64_images(tmp_path: Path):
     md = (
         "# Architecture <script>alert(1)</script> Notes\n\n"
         "* **Pipeline:**\n"
-        "    1. Capture audio & math $\\text{M}_{t+1}$ and *italic* `code_val`\n"
+        "    1. Capture ability ($A$), delta ($\\pm$ variation), and math $\\text{M}_{t+1}$ with *italic* `code_val` (costs $50 to $80)\n"
         f"       ![Visual Cue at 00:00:42](frames/{frame.filename})\n"
-        "    2. Compute delta & review ![Visual Cue at 00:01:00](frames/does_not_exist.jpg)\n\n"
+        "    2. Compute ratio $\\frac{a}{b}$ and review ![Visual Cue at 00:01:00](frames/does_not_exist.jpg)\n\n"
+        "$$\n"
+        "\\sum_{i=1}^n x_i\n"
+        "$$\n\n"
         "| Metric | Value |\n"
         "| :--- | ---: |\n"
         "| Threshold | **0.75** |\n"
@@ -944,7 +947,7 @@ def test_notes_single_file_html_export_with_base64_images(tmp_path: Path):
     saved = cache.save_session_note(
         sid,
         preset="summary",
-        custom_instruction="Keep formulas intact",
+        custom_instruction="SECRET_MANUAL_INSTRUCTION_DO_NOT_SHOW",
         markdown=md,
         referenced_frames=[frame.filename],
         include_visuals=True,
@@ -957,10 +960,17 @@ def test_notes_single_file_html_export_with_base64_images(tmp_path: Path):
     html_doc = cache.export_session_note_html(sid, saved["note_id"])
     b64_expected = base64.b64encode(saved_img_bytes).decode("ascii")
     assert f"data:image/jpeg;base64,{b64_expected}" in html_doc
-    assert "1 Embedded Visual Cue" in html_doc
+    assert "1 Visual Cue" in html_doc
+    assert "SECRET_MANUAL_INSTRUCTION_DO_NOT_SHOW" not in html_doc
+    assert "theme-toggle-btn" in html_doc and "icon-sun" in html_doc and "icon-moon" in html_doc
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_doc
     assert "<script>alert(1)</script>" not in html_doc
-    assert "$\\text{M}_{t+1}$" in html_doc
+    assert '<span class="math-inline"><var>A</var></span>' in html_doc
+    assert '<span class="math-inline">±</span> variation' in html_doc
+    assert '<span class="math-text">M</span><sub><var>t</var>+1</sub>' in html_doc
+    assert 'class="math-frac"' in html_doc
+    assert 'class="math-block"' in html_doc and "∑<sub><var>i</var>=1</sub><sup><var>n</var></sup>" in html_doc
+    assert "costs $50 to $80" in html_doc
     assert "<em>t+1" not in html_doc
     assert "<em>italic</em>" in html_doc
     assert "<code>code_val</code>" in html_doc
