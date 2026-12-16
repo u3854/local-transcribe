@@ -65,8 +65,8 @@ def estimate_tokens(text: str) -> int:
 
 
 def format_segment_line(seg: TranscriptSegment) -> str:
-    """Render one transcript segment with elapsed clock prefix."""
-    return f"[{format_ms_clock(seg.start_ms)}] {seg.text.strip()}"
+    """Render one transcript segment cleanly without redundant timestamp prefixes."""
+    return seg.text.strip()
 
 
 def merge_chronological_timeline(
@@ -245,8 +245,8 @@ def build_note_chunks(
             for ev in cur_events
             if ev.kind == "segment" or (ev.frame is not None and ev.frame.frame_id in kept_ids)
         ]
-        # Add small marker-text cost (~16 tokens/frame label)
-        marker_tokens = len(kept_frames) * 16
+        # Add small marker-text cost (~8 tokens/frame label)
+        marker_tokens = len(kept_frames) * 8
         start_ms = filtered_events[0].timestamp_ms if filtered_events else cur_events[0].timestamp_ms
         end_ms = filtered_events[-1].timestamp_ms if filtered_events else cur_events[-1].timestamp_ms
         chunks.append(

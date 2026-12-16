@@ -318,8 +318,11 @@ def test_serial_notes_visual_markers_embed_toggle_and_zip_export(tmp_path: Path)
     assert "[[V99]]" not in res_embed.markdown
     assert "bogus.jpg" not in res_embed.markdown
     assert res_embed.referenced_frames == [frame.filename]
-    # Verify serial carryover context reached later chunk
+    # Verify serial carryover context reached later chunk and prompts omit timestamps
     user_contents = [json.dumps(c["messages"][1]["content"]) for c in recorded_calls]
+    assert "[Visual Cue [[V1]]]" in user_contents[0]
+    assert "[00:00:" not in user_contents[0]
+    assert "Time range" not in user_contents[0]
     assert any("CARRYOVER_TOKEN" in uc for uc in user_contents[2:])
 
     saved = cache.save_session_note(

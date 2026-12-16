@@ -205,7 +205,7 @@ def _build_chunk_messages(
     if has_attached_images:
         if embed_images:
             rules.append(
-                "EMBED VISUAL MARKERS: Attached screenshots are labeled [[V1]], [[V2]], etc. Place each relevant tag at most ONCE on its own blank line directly under the bullet or section covering that topic/timestamp (for example, `[[V1]]`). Do NOT put tags inside parentheses; match the frame's timestamp to the section chronologically; skip if blank/redundant."
+                "EMBED VISUAL MARKERS: Attached screenshots are labeled [[V1]], [[V2]], etc. in the exact chronological order they occurred during the conversation. Place each relevant tag at most ONCE on its own blank line directly under the bullet or section covering the surrounding discussion (for example, `[[V1]]`). Do NOT put tags inside parentheses; skip if blank/redundant."
             )
         else:
             rules.append(
@@ -216,10 +216,7 @@ def _build_chunk_messages(
 
     system_msg = "\n".join(f"- {r}" for r in rules)
 
-    header_lines = [
-        f"Chunk {chunk.chunk_index} of {total_chunks} "
-        f"(Time range {format_ms_clock(chunk.start_ms)} - {format_ms_clock(chunk.end_ms)})."
-    ]
+    header_lines = [f"Chunk {chunk.chunk_index} of {total_chunks}."]
     if prior_summary.strip():
         header_lines.append(
             f"Prior Context Summary (already covered — do not repeat):\n{prior_summary.strip()}"
@@ -249,9 +246,9 @@ def _build_chunk_messages(
             alias = chunk.alias_for_frame_id(ev.frame.frame_id)
             clock = format_ms_clock(ev.frame.timestamp_ms)
             if embed_images and alias:
-                label = f"[Visual Cue [[{alias}]] at {clock} | {ev.frame.trigger}]"
+                label = f"[Visual Cue [[{alias}]]]"
             else:
-                label = f"[Visual Cue at {clock} | {ev.frame.trigger}]"
+                label = "[Visual Cue]"
             text_buffer.append(label)
             _flush_text()
             data_url = encode_image_data_url(
