@@ -29,9 +29,14 @@ class WhisperEngine:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._lock = threading.Lock()
+        self._model_id: str = settings.model_id
         self._model: Any = None
         self._loading = False
         self._last_error: str | None = None
+
+    @property
+    def model_id(self) -> str:
+        return self._model_id
 
     @property
     def is_loaded(self) -> bool:
@@ -41,14 +46,31 @@ class WhisperEngine:
     def is_loading(self) -> bool:
         return self._loading
 
+    def _is_cached(self, model_id: str) -> bool:
+        cache_name = f"models--{model_id.replace('/', '--')}"
+        return (self.settings.hf_home / "hub" / cache_name).is_dir()
+
     def status(self) -> dict[str, Any]:
         return {
-            "model_id": self.settings.model_id,
+            "model_id": self._model_id,
             "loaded": self.is_loaded,
             "loading": self._loading,
+            "cached": self._is_cached(self._model_id),
             "last_error": self._last_error,
             "hf_home": str(self.settings.hf_home),
         }
+
+    def set_model(self, model_id: str) -> dict[str, Any]:
+        """Switch the active Whisper model ID cleanly, unloading any previously resident weights."""
+        target = (model_id or "").strip()
+        if not target:
+            raise ValueError("Model ID cannot be empty.")
+        if target != self._model_id:
+            self.unload()
+            with self._lock:
+                self._model_id = target
+                self._last_error = None
+        return self.status()
 
     def ensure_loaded(self) -> Any:
         """Load the MLX Whisper model if not already resident in memory."""
@@ -57,10 +79,11 @@ class WhisperEngine:
                 return self._model
             self._loading = True
             self._last_error = None
+            target_id = self._model_id
             try:
                 from mlx_audio.stt import load as stt_load
 
-                model = stt_load(self.settings.model_id)
+                model = stt_load(target_id)
                 if getattr(model, "_processor", None) is None:
                     self._attach_fallback_processor(model)
                 self._model = model
@@ -75,7 +98,7 @@ class WhisperEngine:
         """Attach an upstream WhisperProcessor when an MLX repo omits tokenizer files."""
         from transformers import WhisperProcessor
 
-        mid = self.settings.model_id.lower()
+        mid = self._model_id.lower()
         processor_repo = "openai/whisper-small"
         for variant in (
             "large-v3-turbo",

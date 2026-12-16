@@ -20,7 +20,8 @@
           <span id="active-capture-label">IDLE — NO ACTIVE CAPTURE</span>
         </div>
         <div id="model-pill" class="pill pill-muted">
-          <span id="model-status-text">Model: standby</span>
+          <select id="stt-model-select" class="model-select" title="Select MLX Whisper model (applies to Live & Video → SRT)"></select>
+          <span id="model-status-text">standby</span>
           <button id="unload-model-btn" class="link-btn" title="Free MLX unified memory" hidden>Unload</button>
         </div>
         <button id="cache-btn" class="pill pill-btn" title="Manage local ./.cache storage">

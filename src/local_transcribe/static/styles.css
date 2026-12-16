@@ -85,6 +85,24 @@ code, .mono {
   border-color: var(--accent);
 }
 
+.model-select {
+  background: transparent;
+  color: var(--text);
+  border: none;
+  padding: 0 2px;
+  font-size: 0.8rem;
+  font-weight: 500;
+  max-width: 240px;
+  cursor: pointer;
+}
+.model-select:focus {
+  outline: none;
+}
+.model-select:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .capture-pill {
   display: inline-flex;
   align-items: center;

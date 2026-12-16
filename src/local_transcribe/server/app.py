@@ -59,6 +59,10 @@ class ClearCacheRequest(BaseModel):
     scope: ClearScope = "uploads_and_jobs"
 
 
+class SelectModelRequest(BaseModel):
+    model_id: str
+
+
 class LocalSrtRequest(BaseModel):
     path: str
     extract_frames: bool | None = None
@@ -669,6 +673,7 @@ class LiveCoordinator:
             session_meta = self.cache.create_session(
                 capture_mode=mode,
                 source_type=source,
+                model_id=str(self.engine.status().get("model_id") or self.settings.model_id),
             )
             session = LiveSession(
                 self,
@@ -1134,12 +1139,26 @@ def create_app(
         await asyncio.to_thread(whisper_engine.ensure_loaded)
         return whisper_engine.status()
 
-    @app.post("/api/model/unload")
-    async def unload_model():
-        if coordinator.active_session_ids:
+    @app.post("/api/model/select")
+    async def select_model(req: SelectModelRequest):
+        if coordinator.active_session_ids or srt_manager.active_job_id:
             raise HTTPException(
                 status_code=409,
-                detail="Stop all active recordings before unloading the model.",
+                detail="Stop active live sessions and wait for running SRT jobs before switching Whisper models.",
+            )
+        try:
+            if hasattr(whisper_engine, "set_model"):
+                return await asyncio.to_thread(whisper_engine.set_model, req.model_id)
+            raise HTTPException(status_code=400, detail="Dynamic model switching not supported by engine.")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+
+    @app.post("/api/model/unload")
+    async def unload_model():
+        if coordinator.active_session_ids or srt_manager.active_job_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Stop all active recordings and wait for running SRT jobs before unloading the model.",
             )
         await asyncio.to_thread(whisper_engine.unload)
         return whisper_engine.status()

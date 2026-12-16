@@ -70,6 +70,7 @@ class CacheManager:
         *,
         capture_mode: str,
         source_type: str,
+        model_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a new timestamped session folder inside `./.cache/sessions/`."""
         now = datetime.now()
@@ -83,7 +84,7 @@ class CacheManager:
             "created_at": now.isoformat(timespec="seconds"),
             "capture_mode": capture_mode,
             "source_type": source_type,
-            "model_id": self.settings.model_id,
+            "model_id": model_id or self.settings.model_id,
         }
         (session_dir / "meta.json").write_text(
             json.dumps(meta, indent=2), encoding="utf-8"

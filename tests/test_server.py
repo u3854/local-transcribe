@@ -595,3 +595,55 @@ def test_server_system_audio_app_filter_forwarding(tmp_path: Path, monkeypatch) 
 
             ws.send_json({"action": "stop"})
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
+
+
+def test_whisper_model_presets_and_runtime_switching(tmp_path: Path, monkeypatch) -> None:
+    from local_transcribe.stt.whisper_engine import WhisperEngine
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setenv("HF_HOME", str(tmp_path / "hf_home"))
+    settings = load_settings(project_root=tmp_path)
+    engine = WhisperEngine(settings)
+    engine._model = object()  # simulate loaded weights without Metal device
+    unloaded = {"called": False}
+
+    def fake_unload() -> None:
+        unloaded["called"] = True
+        engine._model = None
+
+    monkeypatch.setattr(engine, "unload", fake_unload)
+    app = create_app(settings, engine=engine)
+
+    with TestClient(app) as client:
+        cfg = client.get("/api/config").json()
+        ids = [m["id"] for m in cfg["stt_models"]]
+        assert "mlx-community/whisper-small-mlx" in ids
+        assert "mlx-community/whisper-large-v3-turbo-asr-8bit" in ids
+
+        bad = client.post("/api/model/select", json={"model_id": "   "})
+        assert bad.status_code == 400
+
+        res = client.post(
+            "/api/model/select",
+            json={"model_id": "mlx-community/whisper-large-v3-turbo-asr-8bit"},
+        )
+        assert res.status_code == 200
+        body = res.json()
+        assert unloaded["called"] is True
+        assert body["model_id"] == "mlx-community/whisper-large-v3-turbo-asr-8bit"
+        assert body["loaded"] is False
+        assert engine.model_id == "mlx-community/whisper-large-v3-turbo-asr-8bit"
+
+        # Switching is blocked while a live session is active
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+            ws.send_json({"action": "start", "mode": "client", "source": "mic"})
+            rec = _wait_ws_type(ws, "state", lambda m: m["state"] == "recording")
+            assert rec["session"]["model_id"] == "mlx-community/whisper-large-v3-turbo-asr-8bit"
+            conflict = client.post(
+                "/api/model/select",
+                json={"model_id": "mlx-community/whisper-small-mlx"},
+            )
+            assert conflict.status_code == 409
+            ws.send_json({"action": "stop"})
+            _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")

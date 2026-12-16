@@ -182,6 +182,19 @@ async function loadConfig() {
         }
       }
     }
+    if (cfg.stt_models && Array.isArray(cfg.stt_models)) {
+      const sel = $("stt-model-select");
+      sel.innerHTML = "";
+      for (const item of cfg.stt_models) {
+        const opt = document.createElement("option");
+        opt.value = item.id;
+        opt.textContent = item.label || item.id;
+        sel.appendChild(opt);
+      }
+      if (cfg.model_id && [...sel.options].some((o) => o.value === cfg.model_id)) {
+        sel.value = cfg.model_id;
+      }
+    }
     if (cfg.language) {
       $("srt-audio-lang").value = cfg.language;
     }
@@ -246,11 +259,22 @@ async function refreshStatus() {
 
 function updateModelBadge(model) {
   if (!model) return;
+  const sel = $("stt-model-select");
+  if (model.model_id) {
+    if (![...sel.options].some((o) => o.value === model.model_id)) {
+      const opt = document.createElement("option");
+      opt.value = model.model_id;
+      opt.textContent = model.model_id.split("/").pop() || model.model_id;
+      sel.appendChild(opt);
+    }
+    sel.value = model.model_id;
+  }
+  sel.disabled = Boolean(model.loading || state.live.activeCount > 0);
   const label = model.loading
-    ? "Model: loading..."
+    ? "loading..."
     : model.loaded
-      ? `Model loaded (${model.model_id.split("/").pop()})`
-      : `Model standby (${model.model_id.split("/").pop()})`;
+      ? "loaded"
+      : "standby";
   $("model-status-text").textContent = label;
   $("unload-model-btn").hidden = !model.loaded;
 }
@@ -624,6 +648,7 @@ function updateCaptureModeUI() {
   });
   $("server-device-select").disabled = !isIdle;
   $("server-audio-app-select").disabled = !isIdle;
+  $("stt-model-select").disabled = state.live.activeCount > 0;
 
   const startBtn = $("start-stop-btn");
   startBtn.disabled = isIdle && (insecureBrowser || limitReached || serverBusyBlocked);
@@ -2292,7 +2317,39 @@ function bindEvents() {
     await loadSessionData(val, { intoLiveView: false });
   });
 
-  // Model unload
+  // Model select & unload
+  $("stt-model-select").addEventListener("change", async () => {
+    const sel = $("stt-model-select");
+    const chosenId = sel.value;
+    if (!chosenId) return;
+    sel.disabled = true;
+    try {
+      const res = await fetch("/api/model/select", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ model_id: chosenId }),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        await refreshStatus();
+        showToast(data.detail || "Could not switch model", true);
+        return;
+      }
+      updateModelBadge(data);
+      const shortName = chosenId.split("/").pop();
+      showToast(
+        data.cached
+          ? `Switched to ${shortName}`
+          : `Switched to ${shortName} (downloads into HF cache on first run)`
+      );
+    } catch (err) {
+      await refreshStatus();
+      showToast(`Model switch failed: ${err.message}`, true);
+    } finally {
+      sel.disabled = state.live.activeCount > 0;
+    }
+  });
+
   $("unload-model-btn").addEventListener("click", async () => {
     const res = await fetch("/api/model/unload", { method: "POST" });
     if (res.ok) {

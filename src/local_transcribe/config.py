@@ -15,6 +15,17 @@ from typing import Dict, Literal
 
 from dotenv import dotenv_values
 
+STT_MODEL_PRESETS: list[dict[str, str]] = [
+    {
+        "id": "mlx-community/whisper-small-mlx",
+        "label": "Small (~459 MB · fast)",
+    },
+    {
+        "id": "mlx-community/whisper-large-v3-turbo-asr-8bit",
+        "label": "Large v3 Turbo 8-bit (~864 MB · accurate)",
+    },
+]
+
 
 def _get_var(env_map: dict[str, str], key: str) -> str | None:
     raw = os.getenv(key)
@@ -183,8 +194,12 @@ class Settings:
 
     def to_client_config(self) -> dict:
         """Return safe runtime configuration consumed by the Web UI."""
+        stt_models = [dict(item) for item in STT_MODEL_PRESETS]
+        if self.model_id and not any(m["id"] == self.model_id for m in stt_models):
+            stt_models.append({"id": self.model_id, "label": self.model_id})
         return {
             "model_id": self.model_id,
+            "stt_models": stt_models,
             "language": self.language or "",
             "sample_rate": self.sample_rate,
             "max_concurrent_live_sessions": self.max_concurrent_live_sessions,
