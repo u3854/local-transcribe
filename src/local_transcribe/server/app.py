@@ -1505,10 +1505,25 @@ def create_app(
         return _enrich_trace_urls(trace)
 
     @app.get("/api/sessions/{session_id}/notes/{note_id}/export")
-    async def export_session_note(session_id: str, note_id: str):
+    async def export_session_note(
+        session_id: str,
+        note_id: str,
+        fmt: Literal["auto", "md", "zip", "html"] = Query(default="auto"),
+    ):
         try:
+            if fmt == "html":
+                html_doc = await asyncio.to_thread(
+                    cache.export_session_note_html, session_id, note_id
+                )
+                return Response(
+                    content=html_doc,
+                    media_type="text/html; charset=utf-8",
+                    headers={
+                        "Content-Disposition": f'attachment; filename="notes_{session_id}.html"'
+                    },
+                )
             note = cache.get_session_note(session_id, note_id)
-            if note.get("referenced_frames"):
+            if fmt == "zip" or (fmt == "auto" and note.get("referenced_frames")):
                 zip_bytes = await asyncio.to_thread(
                     cache.export_session_note_zip, session_id, note_id
                 )

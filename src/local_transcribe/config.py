@@ -145,7 +145,10 @@ class Settings:
     llm_timeout_sec: float = 180.0
     llm_context_tokens: int = 16384
     llm_reserved_output_tokens: int = 2048
-    llm_temperature: float = 0.15
+    llm_temperature: float = 1.0
+    llm_top_p: float = 0.95
+    llm_top_k: int = 64
+    llm_repeat_penalty: float = 1.1
     llm_notes_reasoning_effort: str = "none"
     llm_translate_reasoning_effort: str = "none"
     llm_disable_thinking: bool = True
@@ -229,6 +232,10 @@ class Settings:
                 "model": self.llm_model,
                 "context_tokens": self.llm_context_tokens,
                 "reserved_output_tokens": self.llm_reserved_output_tokens,
+                "temperature": self.llm_temperature,
+                "top_p": self.llm_top_p,
+                "top_k": self.llm_top_k,
+                "repeat_penalty": self.llm_repeat_penalty,
                 "enable_vision": self.llm_enable_vision,
                 "notes_reasoning_effort": self.llm_notes_reasoning_effort,
                 "translate_reasoning_effort": self.llm_translate_reasoning_effort,
@@ -350,7 +357,14 @@ def load_settings(project_root: Path | None = None) -> Settings:
         llm_reserved_output_tokens=max(
             256, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_RESERVED_OUTPUT_TOKENS", 2048)
         ),
-        llm_temperature=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TEMPERATURE", 0.15),
+        llm_temperature=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TEMPERATURE", 1.0),
+        llm_top_p=min(
+            1.0, max(0.0, _env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TOP_P", 0.95))
+        ),
+        llm_top_k=max(0, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_TOP_K", 64)),
+        llm_repeat_penalty=max(
+            0.0, _env_float(env_map, "LOCAL_TRANSCRIBE_LLM_REPEAT_PENALTY", 1.1)
+        ),
         llm_notes_reasoning_effort=_env_str(
             env_map, "LOCAL_TRANSCRIBE_LLM_NOTES_REASONING_EFFORT", "none"
         ).lower(),

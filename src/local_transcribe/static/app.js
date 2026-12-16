@@ -1832,8 +1832,11 @@ function renderTraceStepDetail(step) {
     `Latency: ${formatDurationMs(step.latency_ms)}`,
     `Tokens: ${(step.prompt_tokens ?? "—")} in / ${(step.completion_tokens ?? "—")} out`,
     `Temp: ${step.temperature}`,
-    `Reasoning: ${step.reasoning_effort || "default"}`,
   ];
+  if (step.top_p !== null && step.top_p !== undefined) badges.push(`Top-P: ${step.top_p}`);
+  if (step.top_k !== null && step.top_k !== undefined && step.top_k > 0) badges.push(`Top-K: ${step.top_k}`);
+  if (step.repeat_penalty !== null && step.repeat_penalty !== undefined) badges.push(`Repeat: ${step.repeat_penalty}`);
+  badges.push(`Reasoning: ${step.reasoning_effort || "default"}`);
   if (step.finish_reason) badges.push(`Stop: ${step.finish_reason}`);
   if (step.response_format_type) badges.push(`Format: ${step.response_format_type}`);
   if (step.timings?.prompt_per_second) badges.push(`Prompt: ${step.timings.prompt_per_second} tok/s`);
@@ -2499,6 +2502,11 @@ function bindEvents() {
     const note = state.llm.currentNote;
     if (!note) return;
     window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export`;
+  });
+  $("export-notes-html-btn").addEventListener("click", () => {
+    const note = state.llm.currentNote;
+    if (!note) return;
+    window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export?fmt=html`;
   });
   $("view-notes-trace-btn").addEventListener("click", () => {
     const note = state.llm.currentNote;

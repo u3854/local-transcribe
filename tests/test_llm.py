@@ -220,6 +220,10 @@ def test_openai_client_gemma_fallback_and_thinking_strip(tmp_path: Path):
     )
     assert out == "Clean grounded answer."
     assert len(seen_payloads) == 2
+    assert seen_payloads[0]["temperature"] == pytest.approx(1.0)
+    assert seen_payloads[0]["top_p"] == pytest.approx(0.95)
+    assert seen_payloads[0]["top_k"] == 64
+    assert seen_payloads[0]["repeat_penalty"] == pytest.approx(1.1)
     assert seen_payloads[0]["reasoning_effort"] == "none"
     assert seen_payloads[0]["chat_template_kwargs"] == {"enable_thinking": False}
     assert "chat_template_kwargs" not in seen_payloads[1]
@@ -875,6 +879,106 @@ def test_llm_trace_recorder_captures_sanitized_prompts_timings_and_errors(tmp_pa
     assert step1["raw_output"] == "<thought>internal</thought>\nClean Answer"
     assert step1["output"] == "Clean Answer"
     assert step1["attached_frames"][0]["filename"] == "f1.jpg"
+    assert step1["temperature"] == pytest.approx(1.0)
+    assert step1["top_p"] == pytest.approx(0.95)
+    assert step1["top_k"] == 64
+    assert step1["repeat_penalty"] == pytest.approx(1.1)
     assert "data:image/" not in json.dumps(step1)
     assert step2["status"] == "error"
     assert "503" in (step2["error"] or "")
+
+
+def test_gemma_sampler_strict_endpoint_fallback(tmp_path: Path):
+    cfg = load_settings(tmp_path)
+    seen: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        seen.append(payload)
+        if "repeat_penalty" in payload or "top_k" in payload:
+            return httpx.Response(422, json={"error": "unsupported sampler param"})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "OK"}}]})
+
+    client = OpenAICompatClient(cfg, transport=httpx.MockTransport(handler))
+    out = client.chat_completion([{"role": "user", "content": "hi"}], disable_thinking=False)
+    assert out == "OK"
+    assert len(seen) == 3
+    assert "repeat_penalty" in seen[0] and "top_k" in seen[0]
+    assert "repeat_penalty" not in seen[1] and "top_k" in seen[1]
+    assert "repeat_penalty" not in seen[2] and "top_k" not in seen[2]
+    assert seen[2]["temperature"] == pytest.approx(1.0)
+    assert seen[2]["top_p"] == pytest.approx(0.95)
+
+
+def test_notes_single_file_html_export_with_base64_images(tmp_path: Path):
+    import base64
+
+    cfg = replace(load_settings(tmp_path), llm_auto_unload_whisper=False)
+    cache = CacheManager(cfg)
+    meta = cache.create_session(capture_mode="client", source_type="mic")
+    sid = meta["session_id"]
+
+    jpg_bytes = _jpeg_bytes((40, 120, 210))
+    frame, _sig = cache.save_session_frame(
+        sid,
+        jpg_bytes,
+        index=1,
+        timestamp_ms=42000,
+        capture_mode="client",
+        trigger="manual",
+        target_label="Meeting Tab",
+        diff_score=0.5,
+    )
+    saved_img_bytes = cache.get_session_frame_path(sid, frame.filename).read_bytes()
+
+    md = (
+        "# Architecture <script>alert(1)</script> Notes\n\n"
+        "* **Pipeline:**\n"
+        "    1. Capture audio & math $\\text{M}_{t+1}$ and *italic* `code_val`\n"
+        f"       ![Visual Cue at 00:00:42](frames/{frame.filename})\n"
+        "    2. Compute delta & review ![Visual Cue at 00:01:00](frames/does_not_exist.jpg)\n\n"
+        "| Metric | Value |\n"
+        "| :--- | ---: |\n"
+        "| Threshold | **0.75** |\n"
+    )
+    saved = cache.save_session_note(
+        sid,
+        preset="summary",
+        custom_instruction="Keep formulas intact",
+        markdown=md,
+        referenced_frames=[frame.filename],
+        include_visuals=True,
+        embed_images=True,
+        consolidated=False,
+        chunk_count=1,
+        model_id="gemma-4-26b",
+    )
+
+    html_doc = cache.export_session_note_html(sid, saved["note_id"])
+    b64_expected = base64.b64encode(saved_img_bytes).decode("ascii")
+    assert f"data:image/jpeg;base64,{b64_expected}" in html_doc
+    assert "1 Embedded Visual Cue" in html_doc
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html_doc
+    assert "<script>alert(1)</script>" not in html_doc
+    assert "$\\text{M}_{t+1}$" in html_doc
+    assert "<em>t+1" not in html_doc
+    assert "<em>italic</em>" in html_doc
+    assert "<code>code_val</code>" in html_doc
+    assert "<ol>" in html_doc and "<ul>" in html_doc
+    assert "<table>" in html_doc and '<td style="text-align:right"><strong>0.75</strong></td>' in html_doc
+    assert "[Missing visual cue: does_not_exist.jpg]" in html_doc
+
+    # API endpoint verification (?fmt=html vs default auto zip)
+    app = create_app(cfg, engine=_DummyWhisper())
+    with TestClient(app) as client:
+        html_resp = client.get(
+            f"/api/sessions/{sid}/notes/{saved['note_id']}/export?fmt=html"
+        )
+        assert html_resp.status_code == 200
+        assert "text/html" in html_resp.headers["content-type"]
+        assert f"notes_{sid}.html" in html_resp.headers["content-disposition"]
+        assert f"data:image/jpeg;base64,{b64_expected}" in html_resp.text
+
+        zip_resp = client.get(f"/api/sessions/{sid}/notes/{saved['note_id']}/export")
+        assert zip_resp.status_code == 200
+        assert zip_resp.headers["content-type"] == "application/zip"

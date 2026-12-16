@@ -203,6 +203,9 @@ class LlmTraceRecorder:
         model: str,
         use_vision: bool,
         temperature: float,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
         max_tokens: int,
         reasoning_effort: str | None,
         messages: list[dict[str, Any]],
@@ -253,6 +256,9 @@ class LlmTraceRecorder:
                 "model": model,
                 "use_vision": use_vision,
                 "temperature": temperature,
+                "top_p": top_p,
+                "top_k": top_k,
+                "repeat_penalty": repeat_penalty,
                 "max_tokens": max_tokens,
                 "reasoning_effort": reasoning_effort or "default",
                 "latency_ms": round(float(latency_ms), 1),
@@ -411,6 +417,9 @@ class OpenAICompatClient:
         messages: list[dict[str, Any]],
         *,
         temperature: float | None = None,
+        top_p: float | None = None,
+        top_k: int | None = None,
+        repeat_penalty: float | None = None,
         max_tokens: int | None = None,
         response_format: dict[str, Any] | None = None,
         reasoning_effort: str | None = None,
@@ -426,6 +435,13 @@ class OpenAICompatClient:
         url = f"{base_url}/chat/completions"
 
         temp = self.settings.llm_temperature if temperature is None else float(temperature)
+        eff_top_p = self.settings.llm_top_p if top_p is None else float(top_p)
+        eff_top_k = self.settings.llm_top_k if top_k is None else int(top_k)
+        eff_repeat_penalty = (
+            self.settings.llm_repeat_penalty
+            if repeat_penalty is None
+            else float(repeat_penalty)
+        )
         out_tokens = (
             self.settings.llm_reserved_output_tokens
             if max_tokens is None
@@ -442,9 +458,14 @@ class OpenAICompatClient:
             "model": model,
             "messages": messages,
             "temperature": temp,
+            "top_p": eff_top_p,
             "max_tokens": out_tokens,
             "stream": False,
         }
+        if eff_top_k > 0:
+            payload["top_k"] = eff_top_k
+        if eff_repeat_penalty > 0:
+            payload["repeat_penalty"] = eff_repeat_penalty
         if effort is not None:
             payload["reasoning_effort"] = effort
         if should_disable_thinking and (effort in (None, "none", "minimal")):
@@ -464,6 +485,9 @@ class OpenAICompatClient:
                     model=model,
                     use_vision=use_vision,
                     temperature=temp,
+                    top_p=eff_top_p,
+                    top_k=eff_top_k if eff_top_k > 0 else None,
+                    repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
                     max_tokens=out_tokens,
                     reasoning_effort=effort,
                     messages=messages,
@@ -485,6 +509,9 @@ class OpenAICompatClient:
                     model=model,
                     use_vision=use_vision,
                     temperature=temp,
+                    top_p=eff_top_p,
+                    top_k=eff_top_k if eff_top_k > 0 else None,
+                    repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
                     max_tokens=out_tokens,
                     reasoning_effort=effort,
                     messages=messages,
@@ -519,6 +546,9 @@ class OpenAICompatClient:
                 model=str(resp_json.get("model") or model),
                 use_vision=use_vision,
                 temperature=temp,
+                top_p=eff_top_p,
+                top_k=eff_top_k if eff_top_k > 0 else None,
+                repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
                 max_tokens=out_tokens,
                 reasoning_effort=effort,
                 messages=messages,
@@ -572,6 +602,12 @@ class OpenAICompatClient:
                     continue
                 if "reasoning_effort" in attempt_payload:
                     attempt_payload.pop("reasoning_effort", None)
+                    continue
+                if "repeat_penalty" in attempt_payload:
+                    attempt_payload.pop("repeat_penalty", None)
+                    continue
+                if "top_k" in attempt_payload:
+                    attempt_payload.pop("top_k", None)
                     continue
                 fmt = attempt_payload.get("response_format")
                 if isinstance(fmt, dict) and fmt.get("type") == "json_schema":

@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any, Iterable, Literal
 
 from local_transcribe.config import Settings
+from local_transcribe.storage.html_export import render_notes_html_document
 from local_transcribe.visual.frames import (
     FrameSignature,
     FrameTrigger,
@@ -303,6 +304,22 @@ class CacheManager:
                     zf.write(img_path, arcname=f"frames/{img_path.name}")
         return buf.getvalue()
 
+    def export_session_note_html(self, session_id: str, note_id: str) -> str:
+        """Render a standalone single-file HTML note with base64-embedded visual cue images."""
+        note = self.get_session_note(session_id, note_id)
+        session_dir = self._session_dir(session_id)
+        frames_dir = session_dir / "frames"
+        return render_notes_html_document(
+            str(note.get("markdown", "")),
+            title=str(note.get("session_title") or session_dir.name),
+            session_id=session_dir.name,
+            created_at=str(note.get("created_at", "")),
+            preset=str(note.get("preset", "")),
+            model_id=str(note.get("model_id", "")),
+            custom_instruction=str(note.get("custom_instruction", "")),
+            frames_dir=frames_dir if frames_dir.is_dir() else None,
+        )
+
     def get_cache_stats(self) -> dict[str, Any]:
         """Compute disk usage across all cache buckets."""
         buckets = {
@@ -479,6 +496,22 @@ class CacheManager:
                 if img_path.is_file():
                     zf.write(img_path, arcname=f"frames/{safe_fname}")
         return buf.getvalue()
+
+    def export_session_note_html(self, session_id: str, note_id: str) -> str:
+        """Render a standalone single-file HTML note with base64-embedded visual cue images."""
+        note = self.get_session_note(session_id, note_id)
+        session_dir = self._session_dir(session_id)
+        frames_dir = session_dir / "frames"
+        return render_notes_html_document(
+            str(note.get("markdown", "")),
+            title=str(note.get("session_title") or session_dir.name),
+            session_id=session_dir.name,
+            created_at=str(note.get("created_at", "")),
+            preset=str(note.get("preset", "")),
+            model_id=str(note.get("model_id", "")),
+            custom_instruction=str(note.get("custom_instruction", "")),
+            frames_dir=frames_dir if frames_dir.is_dir() else None,
+        )
 
     def save_srt_translation(
         self,

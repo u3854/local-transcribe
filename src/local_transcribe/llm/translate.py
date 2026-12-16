@@ -346,7 +346,7 @@ def _translate_batch_cues(
         )
         raw = client.chat_completion(
             messages,
-            temperature=min(0.2, settings.llm_temperature),
+            temperature=settings.llm_temperature,
             max_tokens=settings.llm_reserved_output_tokens,
             response_format=_SRT_TRANSLATION_SCHEMA,
             reasoning_effort=reasoning_effort,
@@ -507,7 +507,7 @@ def run_srt_translation_pipeline(
 
         scene_brief = client.chat_completion(
             brief_msgs,
-            temperature=0.1,
+            temperature=settings.llm_temperature,
             max_tokens=180,
             reasoning_effort=effort,
             use_vision=used_vision,
