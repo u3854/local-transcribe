@@ -502,3 +502,96 @@ def test_second_server_capture_rejected(tmp_path: Path, monkeypatch) -> None:
 
             ws1.send_json({"action": "stop"})
             _wait_ws_type(ws1, "state", lambda m: m["state"] == "idle")
+
+
+def test_server_system_audio_app_filter_forwarding(tmp_path: Path, monkeypatch) -> None:
+    from local_transcribe.audio.server_capture import ServerAudioCapture
+
+    cap_all = ServerAudioCapture(
+        load_settings(project_root=tmp_path),
+        source="system",
+        device_id=None,
+        on_samples=lambda _a: None,
+        on_error=lambda _e: None,
+    )
+    assert cap_all._build_sc_command(Path("/tmp/sc_audio_capture")) == ["/tmp/sc_audio_capture"]
+
+    cap_app = ServerAudioCapture(
+        load_settings(project_root=tmp_path),
+        source="both",
+        device_id=None,
+        on_samples=lambda _a: None,
+        on_error=lambda _e: None,
+        audio_app_bundle_id="us.zoom.xos",
+        audio_app_pid=4321,
+        audio_app_name="zoom.us",
+    )
+    assert cap_app._build_sc_command(Path("/tmp/sc_audio_capture")) == [
+        "/tmp/sc_audio_capture",
+        "--bundle-id",
+        "us.zoom.xos",
+        "--pid",
+        "4321",
+        "--app-name",
+        "zoom.us",
+    ]
+
+    captured_kwargs: dict[str, object] = {}
+
+    class FakeServerAudioCapture:
+        def __init__(self, *args, **kwargs) -> None:
+            captured_kwargs.update(kwargs)
+
+        def start(self) -> None:
+            pass
+
+        def stop(self) -> None:
+            pass
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    monkeypatch.setattr("local_transcribe.server.app.ServerAudioCapture", FakeServerAudioCapture)
+    monkeypatch.setattr(
+        "local_transcribe.server.app.list_capture_targets",
+        lambda _s: {
+            "supported": True,
+            "targets": [],
+            "apps": [
+                {
+                    "process_id": 4321,
+                    "app_name": "zoom.us",
+                    "bundle_id": "us.zoom.xos",
+                    "is_meeting_app": True,
+                }
+            ],
+            "error": None,
+        },
+    )
+    settings = load_settings(project_root=tmp_path)
+    app = create_app(settings, engine=DummyWhisperEngine())
+
+    with TestClient(app) as client:
+        vt = client.get("/api/visual/targets")
+        assert vt.status_code == 200
+        assert vt.json()["apps"][0]["bundle_id"] == "us.zoom.xos"
+
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {
+                    "action": "start",
+                    "mode": "server",
+                    "source": "both",
+                    "audio_app": {
+                        "bundle_id": "us.zoom.xos",
+                        "process_id": 4321,
+                        "app_name": "zoom.us",
+                    },
+                }
+            )
+            _wait_ws_type(ws, "state", lambda m: m["state"] == "recording")
+            assert captured_kwargs.get("audio_app_bundle_id") == "us.zoom.xos"
+            assert captured_kwargs.get("audio_app_pid") == 4321
+            assert captured_kwargs.get("audio_app_name") == "zoom.us"
+
+            ws.send_json({"action": "stop"})
+            _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")

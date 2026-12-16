@@ -121,12 +121,18 @@ class ServerAudioCapture:
         device_id: int | None,
         on_samples: Callable[[np.ndarray], None],
         on_error: Callable[[str], None],
+        audio_app_bundle_id: str | None = None,
+        audio_app_pid: int | None = None,
+        audio_app_name: str | None = None,
     ) -> None:
         self.settings = settings
         self.source = source
         self.device_id = device_id
         self.on_samples = on_samples
         self.on_error = on_error
+        self.audio_app_bundle_id = (audio_app_bundle_id or "").strip() or None
+        self.audio_app_pid = int(audio_app_pid) if audio_app_pid else None
+        self.audio_app_name = (audio_app_name or "").strip() or None
 
         self._stop_event = threading.Event()
         self._mic_stream: sd.InputStream | None = None
@@ -201,9 +207,19 @@ class ServerAudioCapture:
         )
         self._mic_stream.start()
 
+    def _build_sc_command(self, bin_path: Path) -> list[str]:
+        cmd = [str(bin_path)]
+        if self.audio_app_bundle_id:
+            cmd.extend(["--bundle-id", self.audio_app_bundle_id])
+        if self.audio_app_pid and self.audio_app_pid > 0:
+            cmd.extend(["--pid", str(self.audio_app_pid)])
+        if self.audio_app_name:
+            cmd.extend(["--app-name", self.audio_app_name])
+        return cmd
+
     def _start_sc_process(self, bin_path: Path) -> None:
         proc = subprocess.Popen(
-            [str(bin_path)],
+            self._build_sc_command(bin_path),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,

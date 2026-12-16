@@ -43,6 +43,7 @@ const state = {
     mode: "change",
     target: { target_type: "display", target_id: 0, label: "Primary Display" },
     targets: [],
+    apps: [],
     targetsLoaded: false,
     frames: [],
     stripCollapsed: false,
@@ -303,7 +304,23 @@ async function refreshVisualTargets() {
     sel.innerHTML = "";
 
     const targets = data.targets || [];
+    const apps = data.apps || [];
     state.visual.targets = targets;
+    state.visual.apps = apps;
+
+    const appSel = $("server-audio-app-select");
+    const prevAppVal = appSel.value;
+    appSel.innerHTML = '<option value="">All System Audio (entire Mac)</option>';
+    for (const app of apps) {
+      const opt = document.createElement("option");
+      opt.value = app.bundle_id || String(app.process_id);
+      const prefix = app.is_meeting_app ? "[Meeting] " : "";
+      opt.textContent = `${prefix}${app.app_name} only`;
+      appSel.appendChild(opt);
+    }
+    if (prevAppVal && [...appSel.options].some((o) => o.value === prevAppVal)) {
+      appSel.value = prevAppVal;
+    }
 
     if (data.error) {
       note.textContent = data.error;
@@ -593,6 +610,7 @@ function updateCaptureModeUI() {
 
   $("client-source-hint").hidden = mode !== "client";
   $("server-device-box").hidden = !(mode === "server" && (source === "mic" || source === "both"));
+  $("server-audio-app-box").hidden = !(mode === "server" && (source === "system" || source === "both"));
   $("server-visual-target-box").hidden = mode !== "server";
   $("insecure-context-banner").hidden = !insecureBrowser;
 
@@ -605,6 +623,7 @@ function updateCaptureModeUI() {
     el.disabled = !isIdle;
   });
   $("server-device-select").disabled = !isIdle;
+  $("server-audio-app-select").disabled = !isIdle;
 
   const startBtn = $("start-stop-btn");
   startBtn.disabled = isIdle && (insecureBrowser || limitReached || serverBusyBlocked);
@@ -689,12 +708,23 @@ async function toggleStartStop() {
   renderLiveVisualStrip();
 
   syncSelectedVisualTarget();
+  const appVal = $("server-audio-app-select").value;
+  const selectedApp = appVal
+    ? (state.visual.apps || []).find((a) => (a.bundle_id || String(a.process_id)) === appVal)
+    : null;
   state.ws.send(
     JSON.stringify({
       action: "start",
       mode,
       source,
       device_id: $("server-device-select").value || null,
+      audio_app: selectedApp
+        ? {
+            bundle_id: selectedApp.bundle_id,
+            process_id: selectedApp.process_id,
+            app_name: selectedApp.app_name,
+          }
+        : null,
       vad,
       visual: {
         recording: state.visual.recording,
@@ -2165,6 +2195,7 @@ function bindEvents() {
   });
 
   $("refresh-devices-btn").addEventListener("click", refreshDevices);
+  $("refresh-audio-apps-btn").addEventListener("click", refreshVisualTargets);
   $("refresh-targets-btn").addEventListener("click", refreshVisualTargets);
   $("visual-target-select").addEventListener("change", () => {
     syncSelectedVisualTarget();

@@ -199,7 +199,12 @@ class LiveSession:
                 int((now - self.started_monotonic - self.paused_total_sec) * 1000),
             )
 
-    def start(self, *, device_id: int | None = None) -> None:
+    def start(
+        self,
+        *,
+        device_id: int | None = None,
+        audio_app: dict[str, Any] | None = None,
+    ) -> None:
         self.worker_thread = threading.Thread(target=self._worker_loop, daemon=True)
         self.worker_thread.start()
 
@@ -208,12 +213,16 @@ class LiveSession:
         self.meter_thread.start()
 
         if self.capture_mode == "server":
+            app_cfg = audio_app or {}
             capture = ServerAudioCapture(
                 self.settings,
                 source=self.source_type,
                 device_id=device_id,
                 on_samples=self.ingest_float32,
                 on_error=self._on_capture_error,
+                audio_app_bundle_id=app_cfg.get("bundle_id"),
+                audio_app_pid=app_cfg.get("process_id"),
+                audio_app_name=app_cfg.get("app_name"),
             )
             try:
                 capture.start()
@@ -617,6 +626,7 @@ class LiveCoordinator:
         mode: Literal["client", "server"],
         source: Literal["mic", "system", "both"],
         device_id: int | None = None,
+        audio_app: dict[str, Any] | None = None,
         vad_config: dict[str, Any] | None = None,
         visual_config: dict[str, Any] | None = None,
         client_label: str | None = None,
@@ -675,7 +685,7 @@ class LiveCoordinator:
                 visual_mode=vmode,
                 visual_target=vtarget,
             )
-            session.start(device_id=device_id)
+            session.start(device_id=device_id, audio_app=audio_app)
 
             self._sessions[session.session_id] = session
             if owner_ws is not None:
@@ -1587,11 +1597,15 @@ def create_app(
                             device_id = int(device_id)
                         else:
                             device_id = None
+                        audio_app = data.get("audio_app")
+                        if not isinstance(audio_app, dict):
+                            audio_app = None
                         await asyncio.to_thread(
                             coordinator.start_session,
                             mode=mode,
                             source=source,
                             device_id=device_id,
+                            audio_app=audio_app,
                             vad_config=data.get("vad"),
                             visual_config=data.get("visual"),
                             client_label=data.get("client_label"),

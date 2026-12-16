@@ -11,14 +11,23 @@ struct CaptureTargetPayload: Encodable {
     let title: String
     let app_name: String
     let bundle_id: String
+    let process_id: Int
     let width: Int
     let height: Int
     let is_meeting_app: Bool
     let label: String
 }
 
+struct AppTargetPayload: Encodable {
+    let process_id: Int
+    let app_name: String
+    let bundle_id: String
+    let is_meeting_app: Bool
+}
+
 struct TargetListPayload: Encodable {
     let targets: [CaptureTargetPayload]
+    let apps: [AppTargetPayload]
     let count: Int
 }
 
@@ -95,6 +104,7 @@ private func listWindows() async throws {
 
         let appName = win.owningApplication?.applicationName ?? "Unknown App"
         let bundleID = win.owningApplication?.bundleIdentifier ?? ""
+        let pid = Int(win.owningApplication?.processID ?? 0)
         let rawTitle = (win.title ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
 
         // Skip helper windows without titles unless they belong to known meeting apps
@@ -112,6 +122,7 @@ private func listWindows() async throws {
                 title: title,
                 app_name: appName,
                 bundle_id: bundleID,
+                process_id: pid,
                 width: w,
                 height: h,
                 is_meeting_app: meeting,
@@ -140,6 +151,7 @@ private func listWindows() async throws {
                 title: label,
                 app_name: "Display",
                 bundle_id: "",
+                process_id: 0,
                 width: Int(disp.width),
                 height: Int(disp.height),
                 is_meeting_app: false,
@@ -148,8 +160,41 @@ private func listWindows() async throws {
         )
     }
 
+    var seenAppKeys = Set<String>()
+    var appTargets: [AppTargetPayload] = []
+    for app in content.applications {
+        let name = app.applicationName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bid = app.bundleIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        if name.isEmpty || bid.isEmpty {
+            continue
+        }
+        // Skip Finder / Dock / Control Center noise for audio app list
+        if bid == "com.apple.finder" || bid == "com.apple.dock" || bid == "com.apple.controlcenter" {
+            continue
+        }
+        let key = "\(bid.lowercased())|\(name.lowercased())"
+        if seenAppKeys.contains(key) {
+            continue
+        }
+        seenAppKeys.insert(key)
+        appTargets.append(
+            AppTargetPayload(
+                process_id: Int(app.processID),
+                app_name: name,
+                bundle_id: bid,
+                is_meeting_app: isMeetingOrBrowserApp(bid)
+            )
+        )
+    }
+    appTargets.sort { lhs, rhs in
+        if lhs.is_meeting_app != rhs.is_meeting_app {
+            return lhs.is_meeting_app && !rhs.is_meeting_app
+        }
+        return lhs.app_name.localizedCaseInsensitiveCompare(rhs.app_name) == .orderedAscending
+    }
+
     let combined = windowTargets + displayTargets
-    writeJSON(TargetListPayload(targets: combined, count: combined.count))
+    writeJSON(TargetListPayload(targets: combined, apps: appTargets, count: combined.count))
 }
 
 @available(macOS 14.0, *)

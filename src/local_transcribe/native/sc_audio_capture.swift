@@ -80,10 +80,37 @@ final class AudioCaptureDelegate: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 }
 
+private func parseArgs(_ args: [String]) -> [String: String] {
+    var result: [String: String] = [:]
+    var idx = 1
+    while idx < args.count {
+        let arg = args[idx]
+        if arg.hasPrefix("--") {
+            let key = String(arg.dropFirst(2))
+            if idx + 1 < args.count && !args[idx + 1].hasPrefix("--") {
+                result[key] = args[idx + 1]
+                idx += 2
+            } else {
+                result[key] = "true"
+                idx += 1
+            }
+        } else {
+            idx += 1
+        }
+    }
+    return result
+}
+
 @main
 struct SCAudioCapture {
     static func main() async {
         signal(SIGPIPE, SIG_IGN)
+        let args = parseArgs(CommandLine.arguments)
+        let targetBundleID = (args["bundle-id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetAppName = (args["app-name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetPID = Int(args["pid"] ?? "") ?? 0
+        let hasAppFilter = !targetBundleID.isEmpty || !targetAppName.isEmpty || targetPID > 0
+
         let sem = DispatchSemaphore(value: 0)
         var shouldExit = false
 
@@ -110,7 +137,34 @@ struct SCAudioCapture {
                 exit(2)
             }
 
-            let filter = SCContentFilter(display: display, excludingWindows: [])
+            let filter: SCContentFilter
+            if hasAppFilter {
+                let matchedApps = content.applications.filter { app in
+                    if !targetBundleID.isEmpty {
+                        if app.bundleIdentifier == targetBundleID ||
+                           app.bundleIdentifier.hasPrefix("\(targetBundleID).") {
+                            return true
+                        }
+                    }
+                    if targetPID > 0 && Int(app.processID) == targetPID {
+                        return true
+                    }
+                    if targetBundleID.isEmpty && !targetAppName.isEmpty {
+                        if app.applicationName.caseInsensitiveCompare(targetAppName) == .orderedSame {
+                            return true
+                        }
+                    }
+                    return false
+                }
+                guard !matchedApps.isEmpty else {
+                    let desc = targetAppName.isEmpty ? (targetBundleID.isEmpty ? "PID \(targetPID)" : targetBundleID) : targetAppName
+                    fputs("Selected audio app '\(desc)' is not running. Start the app or switch to All System Audio.\n", stderr)
+                    exit(4)
+                }
+                filter = SCContentFilter(display: display, including: matchedApps, exceptingWindows: [])
+            } else {
+                filter = SCContentFilter(display: display, excludingWindows: [])
+            }
             let config = SCStreamConfiguration()
             config.capturesAudio = true
             config.excludesCurrentProcessAudio = false

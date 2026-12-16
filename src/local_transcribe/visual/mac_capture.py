@@ -46,7 +46,7 @@ def list_capture_targets(settings: Settings) -> dict[str, Any]:
     try:
         bin_path = ensure_sc_screen_helper(settings)
     except Exception as exc:
-        return {"supported": False, "targets": [], "error": str(exc)}
+        return {"supported": False, "targets": [], "apps": [], "error": str(exc)}
 
     try:
         res = subprocess.run(
@@ -59,20 +59,22 @@ def list_capture_targets(settings: Settings) -> dict[str, Any]:
         return {
             "supported": True,
             "targets": [],
+            "apps": [],
             "error": "ScreenCaptureKit timed out listing windows. Check Screen Recording permission.",
         }
     if res.returncode != 0:
         err = res.stderr.strip() or f"Helper exited with code {res.returncode}"
-        return {"supported": True, "targets": [], "error": err}
+        return {"supported": True, "targets": [], "apps": [], "error": err}
 
     try:
         payload = json.loads(res.stdout.strip() or "{}")
     except json.JSONDecodeError as exc:
-        return {"supported": True, "targets": [], "error": f"Invalid helper output: {exc}"}
+        return {"supported": True, "targets": [], "apps": [], "error": f"Invalid helper output: {exc}"}
 
     return {
         "supported": True,
         "targets": payload.get("targets", []),
+        "apps": payload.get("apps", []),
         "error": None,
     }
 
