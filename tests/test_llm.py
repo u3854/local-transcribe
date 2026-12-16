@@ -26,7 +26,7 @@ from local_transcribe.llm.client import (
     OpenAICompatClient,
     strip_reasoning_tags,
 )
-from local_transcribe.llm.notes import run_notes_pipeline
+from local_transcribe.llm.notes import resolve_visual_markers, run_notes_pipeline
 from local_transcribe.llm.translate import (
     SrtTranslationCancelled,
     parse_srt,
@@ -119,6 +119,69 @@ def test_chunker_chronological_and_frame_budget():
     for ch in chunks:
         times = [ev.timestamp_ms for ev in ch.events]
         assert times == sorted(times)
+
+    # Multi-frame reservation: 5 manual frames spread across a long session must ALL be preserved across chunks
+    long_segs = [
+        TranscriptSegment(
+            index=i + 1,
+            start_ms=i * 60000,
+            end_ms=i * 60000 + 4000,
+            wall_time="10:00:00",
+            source="mic",
+            text="Word " * 120,
+        )
+        for i in range(40)
+    ]
+    five_manual = [
+        VisualFrame(
+            index=i + 1,
+            frame_id=f"m{i+1}",
+            filename=f"manual_{i+1}.jpg",
+            timestamp_ms=(i + 1) * 350000,
+            wall_time="10:05:00",
+            capture_mode="server",
+            trigger="manual",
+            target_label="Teams",
+            width=1280,
+            height=720,
+            dhash="0000000000000000",
+            diff_score=1.0,
+            size_bytes=1000,
+        )
+        for i in range(5)
+    ]
+    long_chunks = build_note_chunks(
+        long_segs,
+        five_manual,
+        context_tokens=16384,
+        reserved_output_tokens=2048,
+        tokens_per_image=900,
+        max_images_per_chunk=5,
+        include_visuals=True,
+    )
+    attached_ids = {fa.frame.frame_id for ch in long_chunks for fa in ch.frame_aliases}
+    assert attached_ids == {"m1", "m2", "m3", "m4", "m5"}
+
+    # Both [[V1]] and single-bracket [V2] resolve deterministically when present in alias map
+    resolved, refs = resolve_visual_markers(
+        (
+            "* **Process:**\n"
+            "    1. Step one [[V1]]\n"
+            "    2. Step two [V2]\n"
+            "* **Summary (Referencing [[V1]]):**\n"
+            "Fake [V99]"
+        ),
+        {"V1": five_manual[0], "V2": five_manual[1]},
+        embed_images=True,
+    )
+    # Image under indented `    1. Step one` preserves 7-space continuation indent (`4 + len("1. ")`) so `2.` is not a code block
+    assert "       ![Visual Cue at 00:05:50](frames/manual_1.jpg)" in resolved
+    assert "       ![Visual Cue at 00:11:40](frames/manual_2.jpg)" in resolved
+    # Repeat mention of [[V1]] inside parens becomes inline clock ref without splitting parens or duplicating image
+    assert "**Summary (Referencing Visual Cue at 00:05:50):**" in resolved
+    assert resolved.count("manual_1.jpg") == 1
+    assert "[V99]" not in resolved
+    assert refs == ["manual_1.jpg", "manual_2.jpg"]
 
 
 def test_openai_client_gemma_fallback_and_thinking_strip(tmp_path: Path):

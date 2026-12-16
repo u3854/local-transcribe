@@ -1052,12 +1052,17 @@ select, input[type="text"] {
 .trace-dialog {
   position: relative;
   z-index: 1;
-  width: min(1120px, 96vw);
-  height: min(86vh, 840px);
+  width: min(1160px, 96vw);
+  height: min(88vh, 880px);
   display: flex;
   flex-direction: column;
   gap: 10px;
   overflow: hidden;
+  transition: width 150ms ease, height 150ms ease;
+}
+.trace-dialog.maximized {
+  width: 98vw;
+  height: 95vh;
 }
 .trace-dialog-head {
   padding-bottom: 8px;
@@ -1168,11 +1173,15 @@ select, input[type="text"] {
   border-radius: 8px;
   background: var(--surface-2);
   overflow-y: auto;
-  padding: 12px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  align-items: stretch;
+  gap: 12px;
   min-width: 0;
+}
+.trace-step-detail > * {
+  flex-shrink: 0;
 }
 .trace-detail-meta {
   display: flex;
@@ -1211,6 +1220,7 @@ select, input[type="text"] {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 .trace-block {
+  flex-shrink: 0;
   border: 1px solid var(--border);
   border-radius: 7px;
   background: var(--surface);
@@ -1221,23 +1231,47 @@ select, input[type="text"] {
   justify-content: space-between;
   align-items: center;
   gap: 8px;
-  padding: 6px 10px;
+  padding: 7px 10px;
   border-bottom: 1px solid var(--border);
-  background: rgba(255, 255, 255, 0.02);
-  font-size: 0.76rem;
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 0.78rem;
   font-weight: 600;
+}
+.trace-block-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  background: transparent;
+  border: none;
+  padding: 0;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+  text-align: left;
+}
+.trace-block-toggle:hover {
+  color: var(--accent);
+}
+.trace-block.collapsed .trace-block-head {
+  border-bottom: none;
 }
 .trace-pre {
   margin: 0;
-  padding: 10px;
+  padding: 10px 12px;
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.78rem;
-  line-height: 1.48;
+  font-size: 0.79rem;
+  line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
-  max-height: 280px;
+  max-height: 320px;
   overflow-y: auto;
   color: var(--text);
+}
+.trace-block.expanded .trace-pre {
+  max-height: none;
+}
+.trace-block.collapsed .trace-pre {
+  display: none;
 }
 .trace-error-banner {
   padding: 8px 10px;

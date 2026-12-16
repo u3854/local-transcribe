@@ -520,7 +520,7 @@
 
   <div id="trace-modal" class="trace-modal" hidden>
     <div class="lightbox-backdrop" id="trace-backdrop"></div>
-    <div class="trace-dialog card">
+    <div id="trace-dialog" class="trace-dialog card">
       <div class="row-between trace-dialog-head">
         <div class="row-gap">
           <strong id="trace-modal-title">LLM Process Trace</strong>
@@ -528,6 +528,7 @@
         </div>
         <div class="row-gap">
           <button id="trace-refresh-btn" class="btn btn-ghost btn-sm" type="button" hidden>Refresh</button>
+          <button id="trace-maximize-btn" class="btn btn-ghost btn-sm" type="button">Expand</button>
           <button id="trace-download-btn" class="btn btn-secondary btn-sm" type="button">Download JSON</button>
           <button id="trace-close-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
         </div>

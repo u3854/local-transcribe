@@ -1569,12 +1569,12 @@ function renderNotesMarkdown(markdown, sessionId) {
   const lines = String(markdown || "").replaceAll("\r\n", "\n").split("\n");
   const htmlParts = [];
   let inCode = false;
-  let inList = false;
+  let listTag = null;
 
   const closeList = () => {
-    if (inList) {
-      htmlParts.push("</ul>");
-      inList = false;
+    if (listTag) {
+      htmlParts.push(`</${listTag}>`);
+      listTag = null;
     }
   };
 
@@ -1609,13 +1609,25 @@ function renderNotesMarkdown(markdown, sessionId) {
       continue;
     }
 
-    const liMatch = trimmed.match(/^[-*]\s+(.*)$/);
-    if (liMatch) {
-      if (!inList) {
-        inList = true;
+    const ulMatch = trimmed.match(/^[-*+]\s+(.*)$/);
+    if (ulMatch) {
+      if (listTag && listTag !== "ul") closeList();
+      if (!listTag) {
+        listTag = "ul";
         htmlParts.push("<ul>");
       }
-      htmlParts.push(`<li>${formatInlineMarkdown(escapeHtmlSafe(liMatch[1]), sessionId)}</li>`);
+      htmlParts.push(`<li>${formatInlineMarkdown(escapeHtmlSafe(ulMatch[1]), sessionId)}</li>`);
+      continue;
+    }
+
+    const olMatch = trimmed.match(/^\d+\.\s+(.*)$/);
+    if (olMatch) {
+      if (listTag && listTag !== "ol") closeList();
+      if (!listTag) {
+        listTag = "ol";
+        htmlParts.push("<ol>");
+      }
+      htmlParts.push(`<li>${formatInlineMarkdown(escapeHtmlSafe(olMatch[1]), sessionId)}</li>`);
       continue;
     }
 
@@ -1720,15 +1732,28 @@ function renderTraceMetricsStrip(summary) {
   }
 }
 
-function makeTraceCodeBlock(title, text, { rawText = null } = {}) {
+function makeTraceCodeBlock(title, text, { rawText = null, startCollapsed = false, startExpanded = false } = {}) {
   const wrap = document.createElement("div");
-  wrap.className = "trace-block";
+  wrap.className = `trace-block${startCollapsed ? " collapsed" : ""}${startExpanded ? " expanded" : ""}`;
 
   const head = document.createElement("div");
   head.className = "trace-block-head";
-  const titleSpan = document.createElement("span");
-  titleSpan.textContent = title;
-  head.appendChild(titleSpan);
+
+  const toggleBtn = document.createElement("button");
+  toggleBtn.type = "button";
+  toggleBtn.className = "trace-block-toggle";
+  const charCount = (text || "").length;
+  const lineCount = text ? String(text).split("\n").length : 0;
+  const syncToggleLabel = () => {
+    const icon = wrap.classList.contains("collapsed") ? "▸" : "▾";
+    toggleBtn.textContent = `${icon} ${title} (${lineCount} lines · ${charCount.toLocaleString()} chars)`;
+  };
+  syncToggleLabel();
+  toggleBtn.addEventListener("click", () => {
+    wrap.classList.toggle("collapsed");
+    syncToggleLabel();
+  });
+  head.appendChild(toggleBtn);
 
   const actions = document.createElement("div");
   actions.className = "row-gap";
@@ -1737,6 +1762,20 @@ function makeTraceCodeBlock(title, text, { rawText = null } = {}) {
   const pre = document.createElement("pre");
   pre.className = "trace-pre";
   pre.textContent = text || "(empty)";
+
+  const expandBtn = document.createElement("button");
+  expandBtn.type = "button";
+  expandBtn.className = "btn btn-ghost btn-sm";
+  expandBtn.textContent = wrap.classList.contains("expanded") ? "Compact" : "Full Height";
+  expandBtn.addEventListener("click", () => {
+    if (wrap.classList.contains("collapsed")) {
+      wrap.classList.remove("collapsed");
+      syncToggleLabel();
+    }
+    const isExp = wrap.classList.toggle("expanded");
+    expandBtn.textContent = isExp ? "Compact" : "Full Height";
+  });
+  actions.appendChild(expandBtn);
 
   if (rawText && rawText.trim() && rawText.trim() !== (text || "").trim()) {
     const rawBtn = document.createElement("button");
@@ -1872,7 +1911,9 @@ function renderTraceStepDetail(step) {
 
 function renderTraceModalData(trace) {
   state.llm.activeTrace = trace;
-  $("trace-model-pill").textContent = trace.model_id || "local-model";
+  const firstStepModel = (trace.steps || []).find((s) => s.model)?.model || "";
+  const rawModel = (firstStepModel || trace.model_id || "local-model").split("/").pop();
+  $("trace-model-pill").textContent = rawModel;
   renderTraceMetricsStrip(trace.summary || {});
 
   const list = $("trace-steps-list");
@@ -2532,6 +2573,11 @@ function bindEvents() {
   // Trace modal controls
   $("trace-close-btn").addEventListener("click", () => {
     $("trace-modal").hidden = true;
+  });
+  $("trace-maximize-btn").addEventListener("click", () => {
+    const dlg = $("trace-dialog");
+    const max = dlg.classList.toggle("maximized");
+    $("trace-maximize-btn").textContent = max ? "Restore" : "Expand";
   });
   $("trace-backdrop").addEventListener("click", () => {
     $("trace-modal").hidden = true;

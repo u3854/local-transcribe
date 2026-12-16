@@ -109,7 +109,17 @@ def _select_representative_frames(
         return list(candidates)
 
     manual_indices = [i for i, f in enumerate(candidates) if f.trigger == "manual"]
-    chosen_indices: set[int] = set(manual_indices[:max_keep])
+    if len(manual_indices) >= max_keep:
+        if len(manual_indices) == max_keep:
+            chosen_indices = set(manual_indices)
+        else:
+            step = len(manual_indices) / float(max_keep)
+            chosen_indices = {
+                manual_indices[min(len(manual_indices) - 1, int(k * step + step * 0.5))]
+                for k in range(max_keep)
+            }
+    else:
+        chosen_indices = set(manual_indices)
 
     remaining_slots = max_keep - len(chosen_indices)
     if remaining_slots > 0:
@@ -257,9 +267,9 @@ def build_note_chunks(
     for ev in timeline:
         if ev.kind == "segment" and ev.segment is not None:
             seg_tok = estimate_tokens(format_segment_line(ev.segment)) + 2
-            # Reserve room for up to 2 images if frames were captured in this window
+            # Reserve room for captured frames (up to max_images_per_chunk) so manual grabs aren't crowded out
             reserved_imgs = (
-                min(len(cur_frames), 2, max_images_per_chunk) * tokens_per_image
+                min(len(cur_frames), max_images_per_chunk) * tokens_per_image
                 if (cur_frames and include_visuals and max_images_per_chunk > 0)
                 else 0
             )

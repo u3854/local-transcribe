@@ -56,9 +56,10 @@ NOTE_PRESETS: dict[str, dict[str, str]] = {
 }
 
 _MARKER_RE = re.compile(
-    r"!\[[^\]]*\]\((?:\[\[)?(V\d+)(?:\]\])?\)|\[\[(V\d+)\]\]"
+    r"!\[[^\]]*\]\((?:\[\[?)?(V\d+)(?:\]\]?)?\)|\[\[?(V\d+)\]?\]"
 )
 _MD_IMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+_LIST_LINE_RE = re.compile(r"^(\s*)((?:[-*+]|\d+\.)\s+)(.*)$")
 
 
 class PipelineCancelled(RuntimeError):
@@ -93,36 +94,82 @@ def resolve_visual_markers(
     *,
     embed_images: bool,
 ) -> tuple[str, list[str]]:
-    """Replace `[[V#]]` markers with deterministic `frames/<file>` links or strip cleanly."""
+    """Replace `[[V#]]` markers cleanly preserving list indentation and avoiding mid-sentence splits."""
     referenced: list[str] = []
+    embedded_once: set[str] = set()
     valid_paths = {f"frames/{frame.filename}": frame.filename for frame in alias_lookup.values()}
 
-    def _replace_marker(match: re.Match[str]) -> str:
-        alias = match.group(1) or match.group(2)
-        frame = alias_lookup.get(alias)
-        if frame is None or not embed_images:
-            return ""
-        rel_path = f"frames/{frame.filename}"
-        if frame.filename not in referenced:
-            referenced.append(frame.filename)
-        clock = format_ms_clock(frame.timestamp_ms)
-        return f"\n\n![Visual Cue at {clock}]({rel_path})\n\n"
-
-    cleaned = _MARKER_RE.sub(_replace_marker, markdown_text)
-
-    # Strip any fabricated Markdown image links not pointing to real session frames
+    # Strip any fabricated Markdown image links before line-by-line marker resolution
     def _validate_md_image(match: re.Match[str]) -> str:
         url = match.group(2).strip()
-        if embed_images and url in valid_paths:
+        if url in valid_paths:
+            if not embed_images:
+                return ""
             fname = valid_paths[url]
             if fname not in referenced:
                 referenced.append(fname)
             return match.group(0)
+        # Keep genuine [[V#]] / [V#] image wrappers for line resolution below
+        inner_marker = re.match(r"^(?:\[\[?)?(V\d+)(?:\]\]?)?$", url)
+        if inner_marker:
+            return match.group(0)
         return ""
 
-    cleaned = _MD_IMAGE_RE.sub(_validate_md_image, cleaned)
-    # Collapse excessive blank lines created by stripped tags
-    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    preprocessed = _MD_IMAGE_RE.sub(_validate_md_image, markdown_text)
+    out_lines: list[str] = []
+
+    for line in preprocessed.replace("\r\n", "\n").splitlines():
+        matches = list(_MARKER_RE.finditer(line))
+        if not matches:
+            out_lines.append(line)
+            continue
+
+        list_match = _LIST_LINE_RE.match(line)
+        if list_match:
+            block_indent = " " * (len(list_match.group(1)) + len(list_match.group(2)))
+        else:
+            lead_len = len(line) - len(line.lstrip(" "))
+            block_indent = " " * lead_len
+
+        pending_images: list[str] = []
+
+        def _inline_sub(m: re.Match[str]) -> str:
+            alias = m.group(1) or m.group(2)
+            frame = alias_lookup.get(alias)
+            if frame is None or not embed_images:
+                return ""
+            rel_path = f"frames/{frame.filename}"
+            if frame.filename not in referenced:
+                referenced.append(frame.filename)
+            clock = format_ms_clock(frame.timestamp_ms)
+            if frame.filename not in embedded_once:
+                embedded_once.add(frame.filename)
+                pending_images.append(f"{block_indent}![Visual Cue at {clock}]({rel_path})")
+            # Leave a readable inline reference if surrounded by prose/parentheses
+            before = line[: m.start()].strip()
+            after = line[m.end() :].strip()
+            if before and after:
+                return f"Visual Cue at {clock}"
+            return ""
+
+        cleaned_line = _MARKER_RE.sub(_inline_sub, line).rstrip()
+        cleaned_line = re.sub(r"\s{2,}(?=[:.,;)])", "", cleaned_line)
+        # Keep empty placeholder lines out unless list prefix had text
+        text_only = cleaned_line.strip()
+        if list_match:
+            prefix_only = (list_match.group(1) + list_match.group(2)).strip()
+            if text_only and text_only != prefix_only:
+                out_lines.append(cleaned_line)
+        elif text_only:
+            out_lines.append(cleaned_line)
+
+        for img_md in pending_images:
+            if out_lines and out_lines[-1] != "":
+                out_lines.append("")
+            out_lines.append(img_md)
+            out_lines.append("")
+
+    cleaned = re.sub(r"\n{3,}", "\n\n", "\n".join(out_lines)).strip()
     return cleaned, referenced
 
 
@@ -146,7 +193,7 @@ def _build_chunk_messages(
 
     rules = [
         "You produce accurate, well-structured Markdown notes from a transcript.",
-        "STRICT GROUNDING: Use ONLY facts, names, technical terms, numbers, and decisions explicitly present in the transcript text or clearly visible in attached Visual Cues.",
+        "STRICT GROUNDING: Use ONLY facts, names, technical terms, numbers, and decisions explicitly present in the transcript text or clearly visible in attached Visual Cues. Ignore obvious ASR audio noise/nonsense words (such as random non-sequitur repetitions or stray foreign characters) rather than treating them as project names.",
         "Do NOT invent or extrapolate anything that is not directly supported. If speech is ambiguous or incomplete, omit or mark [unclear].",
         f"User Goal / Formatting Instruction: {instruction}",
     ]
@@ -158,7 +205,7 @@ def _build_chunk_messages(
     if has_attached_images:
         if embed_images:
             rules.append(
-                "VISUAL MARKERS: Attached images are labeled [[V1]], [[V2]], etc. When an image directly clarifies a slide, diagram, code, or topic in your notes, place its exact tag (e.g. [[V1]]) on its own blank line directly under that point. Never invent tags or filenames; skip tags for redundant or unclear images."
+                "EMBED VISUAL MARKERS: Attached screenshots are labeled [[V1]], [[V2]], etc. Place each relevant tag at most ONCE on its own blank line directly under the bullet or section covering that topic/timestamp (for example, `[[V1]]`). Do NOT put tags inside parentheses; match the frame's timestamp to the section chronologically; skip if blank/redundant."
             )
         else:
             rules.append(
@@ -224,6 +271,11 @@ def _build_chunk_messages(
             )
             actually_used_images = True
 
+    if actually_used_images and embed_images and chunk.frame_aliases:
+        alias_list = ", ".join(f"[[{fa.alias}]]" for fa in chunk.frame_aliases)
+        text_buffer.append(
+            f"[Reminder: Place matching visual cue tags ({alias_list}) on their own blank line directly under the relevant section in your Markdown output.]"
+        )
     _flush_text()
 
     if not actually_used_images:
