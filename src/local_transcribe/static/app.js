@@ -9,6 +9,7 @@ const state = {
     source_type: null,
     session: null,
     lastSessionId: null,
+    nameOwnerSessionId: null,
     activeCount: 0,
     maxSessions: 2,
     serverCaptureBusy: false,
@@ -407,10 +408,53 @@ async function loadSessionData(sessionId, { intoLiveView = false } = {}) {
   if (intoLiveView) {
     state.viewingSessionId = "__live__";
   }
+  state.live.nameOwnerSessionId = sessionId;
+  const nameInput = $("session-name-input");
+  if (nameInput && document.activeElement !== nameInput) {
+    nameInput.value = data.meta?.name || "";
+  }
   renderTranscript();
   renderLiveVisualStrip();
   if (!$("notes-panel").hidden) {
     await refreshSessionNotes(sessionId);
+  }
+}
+
+function activeEditableSessionId() {
+  if (state.viewingSessionId !== "__live__") {
+    return state.viewingSessionId;
+  }
+  if (state.live.session?.session_id) {
+    return state.live.session.session_id;
+  }
+  return state.live.nameOwnerSessionId;
+}
+
+async function commitSessionName({ silent = false } = {}) {
+  const sid = activeEditableSessionId();
+  if (!sid) return;
+  const rawName = $("session-name-input").value.trim();
+  try {
+    const res = await fetch(`/api/sessions/${encodeURIComponent(sid)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name: rawName }),
+    });
+    if (!res.ok) {
+      if (!silent) showToast("Could not update transcript name", true);
+      return;
+    }
+    const data = await res.json();
+    const savedName = data.meta?.name || "";
+    if (state.live.session?.session_id === sid) {
+      state.live.session.name = savedName;
+    }
+    await refreshSessions();
+    if (!silent) {
+      showToast(savedName ? `Named "${savedName}"` : "Cleared transcript name");
+    }
+  } catch {
+    if (!silent) showToast("Could not update transcript name", true);
   }
 }
 
@@ -427,7 +471,8 @@ async function refreshSessions() {
       opt.value = s.session_id;
       const isLive = activeIds.has(s.session_id);
       const prefix = isLive ? "LIVE · " : "";
-      opt.textContent = `${prefix}${s.created_at} (${s.capture_mode}/${s.source_type} · ${s.segment_count})`;
+      const titlePart = s.name ? `${s.name} · ` : "";
+      opt.textContent = `${prefix}${titlePart}${s.created_at} (${s.capture_mode}/${s.source_type} · ${s.segment_count})`;
       sel.appendChild(opt);
     }
     if ([...sel.options].some((o) => o.value === prev)) {
@@ -486,12 +531,19 @@ function handleLiveState(msg) {
     source_type: msg.source_type,
     session: msg.session,
     lastSessionId: msg.session?.session_id || prevSessionId,
+    nameOwnerSessionId: msg.session?.session_id || state.live.nameOwnerSessionId,
     activeCount,
     maxSessions,
     serverCaptureBusy: serverBusy,
     activeSessions,
     triedReattach: state.live.triedReattach,
   };
+  if (msg.session?.session_id) {
+    const nameInput = $("session-name-input");
+    if (nameInput && document.activeElement !== nameInput) {
+      nameInput.value = msg.session.name || "";
+    }
+  }
 
   // Re-attach on page refresh if this tab was controlling an active Server Mac session
   if (!state.live.triedReattach) {
@@ -737,11 +789,19 @@ async function toggleStartStop() {
   const selectedApp = appVal
     ? (state.visual.apps || []).find((a) => (a.bundle_id || String(a.process_id)) === appVal)
     : null;
+  const nameInput = $("session-name-input");
+  const pendingName =
+    state.live.nameOwnerSessionId === null && nameInput ? nameInput.value.trim() : "";
+  if (state.live.nameOwnerSessionId !== null && nameInput) {
+    nameInput.value = "";
+  }
+  state.live.nameOwnerSessionId = null;
   state.ws.send(
     JSON.stringify({
       action: "start",
       mode,
       source,
+      name: pendingName,
       device_id: $("server-device-select").value || null,
       audio_app: selectedApp
         ? {
@@ -1315,6 +1375,12 @@ async function copyStringToClipboard(text, okMsg) {
 
 function clearTranscriptView() {
   state.segments = [];
+  if (state.live.state === "idle") {
+    state.live.nameOwnerSessionId = null;
+    if ($("session-name-input")) {
+      $("session-name-input").value = "";
+    }
+  }
   renderTranscript();
   showToast("Cleared live view (saved session kept in ./.cache)");
 }
@@ -2342,6 +2408,8 @@ function bindEvents() {
       } else {
         state.segments = [];
         state.visual.frames = [];
+        state.live.nameOwnerSessionId = null;
+        if ($("session-name-input")) $("session-name-input").value = "";
         renderTranscript();
         renderLiveVisualStrip();
       }
@@ -2359,6 +2427,22 @@ function bindEvents() {
 
     state.viewingSessionId = val;
     await loadSessionData(val, { intoLiveView: false });
+  });
+
+  const sessionNameInput = $("session-name-input");
+  sessionNameInput.addEventListener("change", () => {
+    if (activeEditableSessionId()) {
+      commitSessionName();
+    }
+  });
+  sessionNameInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (activeEditableSessionId()) {
+        commitSessionName();
+      }
+      sessionNameInput.blur();
+    }
   });
 
   // Model select & unload

@@ -282,7 +282,9 @@ class LlmJobManager:
                     consolidated=result.consolidated,
                     chunk_count=result.chunk_count,
                     model_id=self.settings.llm_model,
-                    session_title=str(session.get("created_at") or session_id),
+                    session_title=str(
+                        session.get("name") or session.get("created_at") or session_id
+                    ),
                     trace_summary=trace_summary,
                     trace_data=trace_recorder.to_dict() if self.settings.llm_save_trace else None,
                 )

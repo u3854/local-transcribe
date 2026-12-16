@@ -75,6 +75,10 @@ class VisualTarget(BaseModel):
     label: str = "Primary Display"
 
 
+class RenameSessionRequest(BaseModel):
+    name: str = ""
+
+
 class NotesGenerateRequest(BaseModel):
     preset: str = "detailed"
     custom_instruction: str = ""
@@ -183,6 +187,7 @@ class LiveSession:
                 "capture_mode": self.capture_mode,
                 "source_type": self.source_type,
                 "client_label": self.client_label,
+                "name": self.meta.get("name", ""),
                 "created_at": self.meta.get("created_at"),
                 "segment_count": self.segment_index,
                 "frame_count": self.visual_index,
@@ -634,6 +639,7 @@ class LiveCoordinator:
         vad_config: dict[str, Any] | None = None,
         visual_config: dict[str, Any] | None = None,
         client_label: str | None = None,
+        session_name: str | None = None,
         owner_ws: WebSocket | None = None,
     ) -> str:
         with self._lock:
@@ -674,6 +680,7 @@ class LiveCoordinator:
                 capture_mode=mode,
                 source_type=source,
                 model_id=str(self.engine.status().get("model_id") or self.settings.model_id),
+                name=session_name or "",
             )
             session = LiveSession(
                 self,
@@ -751,6 +758,16 @@ class LiveCoordinator:
     def stop_all_sessions(self) -> None:
         for sid in self.active_session_ids:
             self.stop_session(session_id=sid)
+
+    def rename_session(self, session_id: str, name: str) -> dict[str, Any]:
+        updated = self.cache.rename_session(session_id, name)
+        with self._lock:
+            sess = self._sessions.get(session_id)
+            if sess is not None:
+                sess.meta["name"] = updated["name"]
+        if sess is not None:
+            self._broadcast_state()
+        return updated
 
     def update_vad(
         self,
@@ -1180,6 +1197,16 @@ def create_app(
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
 
+    @app.patch("/api/sessions/{session_id}")
+    async def rename_session(session_id: str, req: RenameSessionRequest):
+        try:
+            updated = await asyncio.to_thread(
+                coordinator.rename_session, session_id, req.name
+            )
+            return {"meta": updated}
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+
     @app.get("/api/sessions/{session_id}/frames")
     async def list_session_frames(session_id: str):
         try:
@@ -1265,7 +1292,9 @@ def create_app(
                     session_id,
                     include_timestamps=timestamps,
                 )
-                zip_name = f"transcript_{session_id}.zip"
+                zip_name = cache.session_export_filename(
+                    session_id, kind="transcript", ext="zip"
+                )
                 return Response(
                     content=zip_bytes,
                     media_type="application/zip",
@@ -1278,7 +1307,9 @@ def create_app(
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
 
-        filename = f"transcript_{session_id}.{fmt}"
+        filename = cache.session_export_filename(
+            session_id, kind="transcript", ext=fmt
+        )
         return PlainTextResponse(
             content,
             headers={"Content-Disposition": f'attachment; filename="{filename}"'},
@@ -1515,11 +1546,14 @@ def create_app(
                 html_doc = await asyncio.to_thread(
                     cache.export_session_note_html, session_id, note_id
                 )
+                html_name = cache.session_export_filename(
+                    session_id, kind="notes", ext="html"
+                )
                 return Response(
                     content=html_doc,
                     media_type="text/html; charset=utf-8",
                     headers={
-                        "Content-Disposition": f'attachment; filename="notes_{session_id}.html"'
+                        "Content-Disposition": f'attachment; filename="{html_name}"'
                     },
                 )
             note = cache.get_session_note(session_id, note_id)
@@ -1527,17 +1561,23 @@ def create_app(
                 zip_bytes = await asyncio.to_thread(
                     cache.export_session_note_zip, session_id, note_id
                 )
+                zip_name = cache.session_export_filename(
+                    session_id, kind="notes", ext="zip"
+                )
                 return Response(
                     content=zip_bytes,
                     media_type="application/zip",
                     headers={
-                        "Content-Disposition": f'attachment; filename="notes_{session_id}.zip"'
+                        "Content-Disposition": f'attachment; filename="{zip_name}"'
                     },
                 )
+            md_name = cache.session_export_filename(
+                session_id, kind="notes", ext="md"
+            )
             return PlainTextResponse(
                 str(note.get("markdown", "")),
                 headers={
-                    "Content-Disposition": f'attachment; filename="notes_{session_id}.md"'
+                    "Content-Disposition": f'attachment; filename="{md_name}"'
                 },
             )
         except FileNotFoundError:
@@ -1643,6 +1683,7 @@ def create_app(
                             vad_config=data.get("vad"),
                             visual_config=data.get("visual"),
                             client_label=data.get("client_label"),
+                            session_name=data.get("name"),
                             owner_ws=ws,
                         )
                     elif action == "subscribe":

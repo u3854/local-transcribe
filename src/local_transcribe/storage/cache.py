@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import uuid
 import zipfile
@@ -25,6 +26,37 @@ from local_transcribe.visual.frames import (
 )
 
 ClearScope = Literal["uploads_and_jobs", "sessions", "all"]
+
+
+_DT_PREFIX_RE = re.compile(r"^(\d{8}_\d{6})(?:_|$)")
+
+
+def sanitize_session_name(raw: str | None) -> str:
+    """Normalize user-provided transcript/session display name."""
+    cleaned = " ".join(str(raw or "").split())
+    return cleaned[:100]
+
+
+def slugify_export_prefix(name: str | None) -> str:
+    """Convert a session name into a clean, filesystem-safe filename prefix."""
+    cleaned = sanitize_session_name(name)
+    if not cleaned:
+        return ""
+    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", cleaned).strip("-_")
+    return slug[:60]
+
+
+def _session_datetime_stamp(session_id: str, created_at: str = "") -> str:
+    """Extract YYYYMMDD_HHMMSS datetime suffix for exported filenames."""
+    m = _DT_PREFIX_RE.match(Path(session_id).name)
+    if m:
+        return m.group(1)
+    if created_at:
+        try:
+            return datetime.fromisoformat(created_at).strftime("%Y%m%d_%H%M%S")
+        except ValueError:
+            pass
+    return Path(session_id).name
 
 
 def format_ms_clock(ms: int) -> str:
@@ -72,6 +104,7 @@ class CacheManager:
         capture_mode: str,
         source_type: str,
         model_id: str | None = None,
+        name: str = "",
     ) -> dict[str, Any]:
         """Create a new timestamped session folder inside `./.cache/sessions/`."""
         now = datetime.now()
@@ -82,18 +115,54 @@ class CacheManager:
 
         meta = {
             "session_id": session_id,
+            "name": sanitize_session_name(name),
             "created_at": now.isoformat(timespec="seconds"),
             "capture_mode": capture_mode,
             "source_type": source_type,
             "model_id": model_id or self.settings.model_id,
         }
         (session_dir / "meta.json").write_text(
-            json.dumps(meta, indent=2), encoding="utf-8"
+            json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
         )
         (session_dir / "segments.jsonl").touch()
         (session_dir / "transcript.txt").touch()
         (session_dir / "frames").mkdir(parents=True, exist_ok=True)
         return meta
+
+    def rename_session(self, session_id: str, name: str) -> dict[str, Any]:
+        """Update and persist the optional display/export name for a session."""
+        session_dir = self._session_dir(session_id)
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["name"] = sanitize_session_name(name)
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        return meta
+
+    def session_export_filename(
+        self,
+        session_id: str,
+        *,
+        kind: Literal["transcript", "notes"] = "transcript",
+        ext: str = "txt",
+    ) -> str:
+        """Build `<name>_<YYYYMMDD_HHMMSS>.<ext>` when named, else legacy `<kind>_<session_id>.<ext>`."""
+        session_dir = self._session_dir(session_id)
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        prefix = slugify_export_prefix(str(meta.get("name", "")))
+        clean_ext = ext.lstrip(".")
+        if prefix:
+            dt_stamp = _session_datetime_stamp(
+                session_dir.name, str(meta.get("created_at", ""))
+            )
+            if kind == "notes":
+                return f"{prefix}_notes_{dt_stamp}.{clean_ext}"
+            return f"{prefix}_{dt_stamp}.{clean_ext}"
+        return f"{kind}_{session_dir.name}.{clean_ext}"
 
     def append_segment(self, session_id: str, segment: TranscriptSegment) -> None:
         """Append a transcribed segment to `segments.jsonl` and `transcript.txt`."""
@@ -243,7 +312,8 @@ class CacheManager:
         lines: list[str] = []
         if fmt == "md":
             frames = self.list_session_frames(session_id)
-            lines.append(f"# Transcript — {meta.get('created_at', session_id)}")
+            heading = str(meta.get("name") or meta.get("created_at") or session_id)
+            lines.append(f"# Transcript — {heading}")
             lines.append(
                 f"_Mode: {meta.get('capture_mode')} · Source: {meta.get('source_type')} · Model: {meta.get('model_id')}_"
             )
@@ -293,8 +363,15 @@ class CacheManager:
         frames = self.list_session_frames(session_id)
 
         buf = BytesIO()
+        md_arcname = (
+            self.session_export_filename(session_id, kind="transcript", ext="md")
+            if slugify_export_prefix(
+                json.loads((self._session_dir(session_id) / "meta.json").read_text(encoding="utf-8")).get("name", "")
+            )
+            else "transcript.md"
+        )
         with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr("transcript.md", md_text.encode("utf-8"))
+            zf.writestr(md_arcname, md_text.encode("utf-8"))
             jsonl_path = frames_dir / "frames.jsonl"
             if jsonl_path.is_file():
                 zf.write(jsonl_path, arcname="frames/frames.jsonl")
@@ -303,22 +380,6 @@ class CacheManager:
                 if img_path.is_file():
                     zf.write(img_path, arcname=f"frames/{img_path.name}")
         return buf.getvalue()
-
-    def export_session_note_html(self, session_id: str, note_id: str) -> str:
-        """Render a standalone single-file HTML note with base64-embedded visual cue images."""
-        note = self.get_session_note(session_id, note_id)
-        session_dir = self._session_dir(session_id)
-        frames_dir = session_dir / "frames"
-        return render_notes_html_document(
-            str(note.get("markdown", "")),
-            title=str(note.get("session_title") or session_dir.name),
-            session_id=session_dir.name,
-            created_at=str(note.get("created_at", "")),
-            preset=str(note.get("preset", "")),
-            model_id=str(note.get("model_id", "")),
-            custom_instruction=str(note.get("custom_instruction", "")),
-            frames_dir=frames_dir if frames_dir.is_dir() else None,
-        )
 
     def get_cache_stats(self) -> dict[str, Any]:
         """Compute disk usage across all cache buckets."""
@@ -483,13 +544,13 @@ class CacheManager:
         return json.loads(trace_path.read_text(encoding="utf-8"))
 
     def export_session_note_zip(self, session_id: str, note_id: str) -> bytes:
-        """Bundle `<session_id>_notes.md` with referenced `frames/*.jpg` inside a zip."""
+        """Bundle `<notes_stem>.md` with referenced `frames/*.jpg` inside a zip."""
         note = self.get_session_note(session_id, note_id)
         session_dir = self._session_dir(session_id)
-        safe_id = session_dir.name
+        md_arcname = self.session_export_filename(session_id, kind="notes", ext="md")
         buf = BytesIO()
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-            zf.writestr(f"notes_{safe_id}.md", str(note.get("markdown", "")))
+            zf.writestr(md_arcname, str(note.get("markdown", "")))
             for fname in note.get("referenced_frames") or []:
                 safe_fname = Path(str(fname)).name
                 img_path = session_dir / "frames" / safe_fname
@@ -501,10 +562,17 @@ class CacheManager:
         """Render a standalone single-file HTML note with base64-embedded visual cue images."""
         note = self.get_session_note(session_id, note_id)
         session_dir = self._session_dir(session_id)
+        meta_path = session_dir / "meta.json"
+        sess_name = ""
+        if meta_path.is_file():
+            try:
+                sess_name = str(json.loads(meta_path.read_text(encoding="utf-8")).get("name", ""))
+            except Exception:
+                sess_name = ""
         frames_dir = session_dir / "frames"
         return render_notes_html_document(
             str(note.get("markdown", "")),
-            title=str(note.get("session_title") or session_dir.name),
+            title=str(sess_name or note.get("session_title") or session_dir.name),
             session_id=session_dir.name,
             created_at=str(note.get("created_at", "")),
             preset=str(note.get("preset", "")),

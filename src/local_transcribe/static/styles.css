@@ -561,6 +561,14 @@ select, input[type="text"] {
   max-width: 240px;
 }
 
+.toolbar-left input.session-name-input {
+  width: 200px;
+  min-width: 140px;
+  max-width: 240px;
+  padding: 6px 10px;
+  font-size: 0.84rem;
+}
+
 .checkbox-label {
   display: inline-flex;
   align-items: center;

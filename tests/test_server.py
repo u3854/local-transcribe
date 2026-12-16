@@ -647,3 +647,95 @@ def test_whisper_model_presets_and_runtime_switching(tmp_path: Path, monkeypatch
             assert conflict.status_code == 409
             ws.send_json({"action": "stop"})
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
+
+
+def test_session_naming_rename_and_export_filenames(tmp_path: Path, monkeypatch) -> None:
+    import zipfile
+    from io import BytesIO
+    from PIL import Image
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+    engine = DummyWhisperEngine()
+    app = create_app(settings, engine=engine)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live") as ws:
+            ws.receive_json()
+            ws.send_json(
+                {
+                    "action": "start",
+                    "mode": "client",
+                    "source": "mic",
+                    "name": "morning-meeting",
+                }
+            )
+            rec = _wait_ws_type(ws, "state", lambda m: m["state"] == "recording")
+            sid = rec["session"]["session_id"]
+            dt_stamp = sid[:15]
+            assert rec["session"]["name"] == "morning-meeting"
+            assert any(s.get("name") == "morning-meeting" for s in rec["active_sessions"])
+
+            # Attach a frame + save a note while live
+            buf = BytesIO()
+            Image.new("RGB", (160, 90), color=(30, 80, 160)).save(buf, format="JPEG")
+            frame_rec, _sig = app.state.cache.save_session_frame(
+                sid,
+                buf.getvalue(),
+                index=1,
+                timestamp_ms=2000,
+                capture_mode="client",
+                trigger="manual",
+                target_label="Tab",
+            )
+
+            # Stop session before renaming/exporting post-stop
+            ws.send_json({"action": "stop"})
+            _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
+
+        txt_resp = client.get(f"/api/sessions/{sid}/export?fmt=txt")
+        assert txt_resp.status_code == 200
+        assert f'filename="morning-meeting_{dt_stamp}.txt"' in txt_resp.headers["content-disposition"]
+
+        zip_resp = client.get(f"/api/sessions/{sid}/export?fmt=md")
+        assert zip_resp.status_code == 200
+        assert f'filename="morning-meeting_{dt_stamp}.zip"' in zip_resp.headers["content-disposition"]
+        with zipfile.ZipFile(BytesIO(zip_resp.content), "r") as zf:
+            assert f"morning-meeting_{dt_stamp}.md" in zf.namelist()
+
+        # Rename session and verify exports + notes HTML/ZIP reflect new sanitized prefix
+        ren = client.patch(f"/api/sessions/{sid}", json={"name": "  Standup Sync!!  "})
+        assert ren.status_code == 200
+        assert ren.json()["meta"]["name"] == "Standup Sync!!"
+
+        sessions = client.get("/api/sessions").json()["sessions"]
+        assert sessions[0]["name"] == "Standup Sync!!"
+
+        srt_resp = client.get(f"/api/sessions/{sid}/export?fmt=srt")
+        assert srt_resp.status_code == 200
+        assert f'filename="Standup-Sync_{dt_stamp}.srt"' in srt_resp.headers["content-disposition"]
+
+        note = app.state.cache.save_session_note(
+            sid,
+            preset="summary",
+            custom_instruction="",
+            markdown=f"# Notes\n![Visual Cue](frames/{frame_rec.filename})",
+            referenced_frames=[frame_rec.filename],
+            include_visuals=True,
+            embed_images=True,
+            consolidated=False,
+            chunk_count=1,
+            model_id="gemma",
+        )
+        html_exp = client.get(
+            f"/api/sessions/{sid}/notes/{note['note_id']}/export?fmt=html"
+        )
+        assert html_exp.status_code == 200
+        assert f'filename="Standup-Sync_notes_{dt_stamp}.html"' in html_exp.headers["content-disposition"]
+        assert "<title>Standup Sync!!</title>" in html_exp.text
+
+        note_zip = client.get(f"/api/sessions/{sid}/notes/{note['note_id']}/export")
+        assert note_zip.status_code == 200
+        assert f'filename="Standup-Sync_notes_{dt_stamp}.zip"' in note_zip.headers["content-disposition"]
+        with zipfile.ZipFile(BytesIO(note_zip.content), "r") as zf:
+            assert f"Standup-Sync_notes_{dt_stamp}.md" in zf.namelist()
