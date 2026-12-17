@@ -1,3 +1,14 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use super::vad::MicSpeechGate;
+use super::LocalMeterPayload;
+
+pub const HOP_SAMPLES: usize = 800; // 50 ms at 16 kHz
+
 /// Mix gated mic + system 16 kHz mono float32 hops into little-endian PCM16 bytes.
 ///
 /// When `mic_armed == false`, system audio is passed through at unity gain (1.0)
@@ -20,6 +31,70 @@ pub fn mix_to_pcm16_le(mic: &[f32], sys: &[f32], mic_armed: bool) -> Vec<u8> {
         bytes.extend_from_slice(&pcm16.to_le_bytes());
     }
     bytes
+}
+
+/// Shared 50 ms mixer thread used by both macOS and Windows audio capture adapters.
+pub fn spawn_mixer_thread(
+    stop_flag: Arc<AtomicBool>,
+    gate: Arc<Mutex<MicSpeechGate>>,
+    mic_buf: Arc<Mutex<VecDeque<f32>>>,
+    sys_buf: Arc<Mutex<VecDeque<f32>>>,
+    on_pcm16: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
+    on_meter: Arc<dyn Fn(LocalMeterPayload) + Send + Sync>,
+) -> JoinHandle<()> {
+    thread::spawn(move || {
+        let mut last_meter = Instant::now();
+        while !stop_flag.load(Ordering::Relaxed) {
+            thread::sleep(Duration::from_millis(50));
+            if stop_flag.load(Ordering::Relaxed) {
+                break;
+            }
+
+            let sys_hop: Vec<f32> = if let Ok(mut sb) = sys_buf.lock() {
+                let take = sb.len().min(HOP_SAMPLES);
+                let mut v: Vec<f32> = sb.drain(..take).collect();
+                if v.len() < HOP_SAMPLES {
+                    v.resize(HOP_SAMPLES, 0.0);
+                }
+                v
+            } else {
+                vec![0.0; HOP_SAMPLES]
+            };
+
+            let mic_hop: Vec<f32> = if let Ok(mut mb) = mic_buf.lock() {
+                let take = mb.len().min(HOP_SAMPLES);
+                let mut v: Vec<f32> = mb.drain(..take).collect();
+                if v.len() < HOP_SAMPLES {
+                    v.resize(HOP_SAMPLES, 0.0);
+                }
+                v
+            } else {
+                vec![0.0; HOP_SAMPLES]
+            };
+
+            let (gated_mic, mic_rms, mic_speech, mic_armed_now) =
+                if let Ok(mut g) = gate.lock() {
+                    let (out, rms, sp) = g.process_hop(&mic_hop);
+                    (out, rms, sp, g.is_armed())
+                } else {
+                    (vec![0.0; HOP_SAMPLES], 0.0, false, false)
+                };
+
+            let sys_rms = MicSpeechGate::compute_rms(&sys_hop);
+            let pcm16 = mix_to_pcm16_le(&gated_mic, &sys_hop, mic_armed_now);
+            on_pcm16(pcm16);
+
+            if last_meter.elapsed() >= Duration::from_millis(80) {
+                last_meter = Instant::now();
+                on_meter(LocalMeterPayload {
+                    mic_rms,
+                    sys_rms,
+                    mic_speech,
+                    mic_armed: mic_armed_now,
+                });
+            }
+        }
+    })
 }
 
 #[cfg(test)]

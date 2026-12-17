@@ -12,6 +12,7 @@ import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
@@ -29,7 +30,14 @@ from local_transcribe.audio.server_capture import (
     list_input_devices,
     sc_helper_status,
 )
-from local_transcribe.config import Settings, get_settings
+from local_transcribe.config import (
+    Settings,
+    detect_lan_ip,
+    get_settings,
+    normalize_llm_base_url,
+    save_runtime_llm_overrides,
+    update_env_host_setting,
+)
 from local_transcribe.llm.client import OpenAICompatClient
 from local_transcribe.llm.jobs import LlmJobManager
 from local_transcribe.llm.notes import NOTE_PRESETS
@@ -100,6 +108,19 @@ class SrtTranslateRequest(BaseModel):
     reasoning_effort: str | None = None
     cooldown_every_n: int | None = None
     cooldown_sec: float | None = None
+
+
+class LlmConfigUpdateRequest(BaseModel):
+    base_url: str
+    model: str = "local-model"
+    vision_base_url: str = ""
+    vision_model: str = ""
+    api_key: str | None = None
+    clear_api_key: bool = False
+
+
+class LanConfigUpdateRequest(BaseModel):
+    allow_lan: bool
 
 
 class LiveSession:
@@ -1107,7 +1128,13 @@ def create_app(
     app = FastAPI(title="local-transcribe", version="0.1.0", lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
-        allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|tauri://localhost|https?://tauri\.localhost)$",
+        allow_origin_regex=(
+            r"^("
+            r"https?://(localhost|127\.0\.0\.1|10\.\d+\.\d+\.\d+|192\.168\.\d+\.\d+|172\.(1[6-9]|2\d|3[01])\.\d+\.\d+|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+)(:\d+)?"
+            r"|tauri://localhost"
+            r"|https?://tauri\.localhost"
+            r")$"
+        ),
         allow_credentials=False,
         allow_methods=["*"],
         allow_headers=["*"],
@@ -1131,7 +1158,8 @@ def create_app(
 
     @app.get("/api/config")
     async def get_client_config():
-        return cfg.to_client_config()
+        cur: Settings = app.state.settings
+        return cur.to_client_config()
 
     def _format_frame(prefix: str, frame: Any) -> dict[str, Any]:
         return {
@@ -1142,15 +1170,27 @@ def create_app(
 
     @app.get("/api/status")
     async def get_status():
+        cur: Settings = app.state.settings
+        lan_ip = detect_lan_ip()
+        scheme = "https" if cur.https else "http"
+        lan_url = f"{scheme}://{lan_ip}:{cur.port}" if lan_ip else None
         return {
             "host": socket.gethostname(),
             "platform": sys.platform,
-            "ffmpeg_available": shutil.which(cfg.ffmpeg_bin) is not None,
-            "sc_helper": sc_helper_status(cfg),
-            "sc_screen_helper": sc_screen_helper_status(cfg),
+            "ffmpeg_available": shutil.which(cur.ffmpeg_bin) is not None,
+            "sc_helper": sc_helper_status(cur),
+            "sc_screen_helper": sc_screen_helper_status(cur),
             "model": whisper_engine.status(),
             "live": coordinator.status_dict(),
             "cache": cache.get_cache_stats(),
+            "network": {
+                "bind_host": cur.host,
+                "port": cur.port,
+                "https": cur.https,
+                "allow_lan": cur.host == "0.0.0.0",
+                "lan_ip": lan_ip,
+                "lan_url": lan_url,
+            },
         }
 
     @app.get("/api/devices")
@@ -1491,18 +1531,110 @@ def create_app(
 
     @app.get("/api/llm/status")
     async def get_llm_status():
+        cur: Settings = app.state.settings
         health = await asyncio.to_thread(resolved_llm_client.check_health)
         return {
             **health,
-            "context_tokens": cfg.llm_context_tokens,
-            "reserved_output_tokens": cfg.llm_reserved_output_tokens,
-            "enable_vision": cfg.llm_enable_vision,
-            "notes_reasoning_effort": cfg.llm_notes_reasoning_effort,
-            "translate_reasoning_effort": cfg.llm_translate_reasoning_effort,
+            "vision_base_url": cur.llm_vision_base_url,
+            "vision_model": cur.llm_vision_model,
+            "has_api_key": bool(cur.llm_api_key.strip()),
+            "context_tokens": cur.llm_context_tokens,
+            "reserved_output_tokens": cur.llm_reserved_output_tokens,
+            "enable_vision": cur.llm_enable_vision,
+            "notes_reasoning_effort": cur.llm_notes_reasoning_effort,
+            "translate_reasoning_effort": cur.llm_translate_reasoning_effort,
             "presets": [
                 {"id": pid, "label": info["label"], "instruction": info["instruction"]}
                 for pid, info in NOTE_PRESETS.items()
             ],
+        }
+
+    @app.get("/api/llm/config")
+    async def get_llm_config():
+        cur: Settings = app.state.settings
+        return {
+            "base_url": cur.llm_base_url,
+            "model": cur.llm_model,
+            "vision_base_url": cur.llm_vision_base_url,
+            "vision_model": cur.llm_vision_model,
+            "has_api_key": bool(cur.llm_api_key.strip()),
+        }
+
+    @app.post("/api/llm/config")
+    async def update_llm_config(req: LlmConfigUpdateRequest):
+        if llm_manager.has_active_job():
+            raise HTTPException(
+                status_code=409,
+                detail="Wait for the active LLM job to finish or cancel it before changing LLM settings.",
+            )
+        base_url = normalize_llm_base_url(req.base_url)
+        if not base_url:
+            raise HTTPException(status_code=400, detail="LLM Base URL is required.")
+
+        vision_base_url = normalize_llm_base_url(req.vision_base_url)
+        cur: Settings = app.state.settings
+        next_model = req.model.strip() or "local-model"
+        next_vision_model = req.vision_model.strip()
+        if req.clear_api_key:
+            next_api_key = ""
+        elif req.api_key is not None and req.api_key.strip() != "":
+            next_api_key = req.api_key.strip()
+        elif req.api_key is not None and req.api_key == "":
+            # Empty string without clear_api_key keeps existing key unless clear_api_key is set
+            next_api_key = cur.llm_api_key
+        else:
+            next_api_key = cur.llm_api_key
+
+        next_cfg = replace(
+            cur,
+            llm_base_url=base_url,
+            llm_model=next_model,
+            llm_vision_base_url=vision_base_url,
+            llm_vision_model=next_vision_model,
+            llm_api_key=next_api_key,
+        )
+        app.state.settings = next_cfg
+        coordinator.settings = next_cfg
+        srt_manager.settings = next_cfg
+        llm_manager.update_settings(next_cfg)
+
+        save_runtime_llm_overrides(
+            next_cfg.cache_dir,
+            {
+                "llm_base_url": next_cfg.llm_base_url,
+                "llm_model": next_cfg.llm_model,
+                "llm_vision_base_url": next_cfg.llm_vision_base_url,
+                "llm_vision_model": next_cfg.llm_vision_model,
+                "llm_api_key": next_cfg.llm_api_key,
+            },
+        )
+
+        health = await asyncio.to_thread(resolved_llm_client.check_health)
+        return {
+            "config": {
+                "base_url": next_cfg.llm_base_url,
+                "model": next_cfg.llm_model,
+                "vision_base_url": next_cfg.llm_vision_base_url,
+                "vision_model": next_cfg.llm_vision_model,
+                "has_api_key": bool(next_cfg.llm_api_key.strip()),
+            },
+            "health": health,
+        }
+
+    @app.post("/api/server/lan-config")
+    async def update_server_lan_config(req: LanConfigUpdateRequest):
+        cur: Settings = app.state.settings
+        target_host = "0.0.0.0" if req.allow_lan else "127.0.0.1"
+        update_env_host_setting(cur.project_root, target_host)
+        lan_ip = detect_lan_ip()
+        scheme = "https" if cur.https else "http"
+        return {
+            "bind_host": cur.host,
+            "configured_host": target_host,
+            "allow_lan": req.allow_lan,
+            "restart_required": cur.host != target_host,
+            "lan_ip": lan_ip,
+            "lan_url": f"{scheme}://{lan_ip}:{cur.port}" if lan_ip else None,
         }
 
     @app.get("/api/llm/jobs/{llm_job_id}")

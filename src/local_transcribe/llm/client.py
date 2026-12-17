@@ -341,6 +341,10 @@ class OpenAICompatClient:
         self.settings = settings
         self._transport = transport
 
+    def update_settings(self, settings: Settings) -> None:
+        """Swap active runtime settings so URL/model/key edits apply immediately."""
+        self.settings = settings
+
     def endpoint_config(self, *, use_vision: bool = False) -> tuple[str, str, str]:
         """Return `(base_url, model, api_key)` for text or vision requests."""
         base_url = (

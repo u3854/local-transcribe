@@ -1,9 +1,10 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, Trash2, X } from "lucide-react";
+import { Check, Plus, RefreshCw, Trash2, Wifi, X } from "lucide-react";
 import { desktopCommands, serverApi } from "../../shared/api";
 import type {
   DesktopSettings,
   InputDeviceInfo,
+  LlmEndpointConfig,
   ServerStatus,
   VisualTargetsPayload,
 } from "../../shared/types";
@@ -13,10 +14,19 @@ interface SettingsModalProps {
   settings: DesktopSettings;
   serverStatus: ServerStatus | null;
   connected: boolean;
+  sessionActive: boolean;
   onClose: () => void;
   onSave: (next: DesktopSettings) => Promise<void>;
   onRefreshStatus: () => void;
+  onRefreshLlmStatus: () => void;
   onToast: (msg: string) => void;
+}
+
+function normalizeClientUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) return "http://127.0.0.1:8765";
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed;
+  return `http://${trimmed}`;
 }
 
 export default function SettingsModal({
@@ -24,9 +34,11 @@ export default function SettingsModal({
   settings,
   serverStatus,
   connected,
+  sessionActive,
   onClose,
   onSave,
   onRefreshStatus,
+  onRefreshLlmStatus,
   onToast,
 }: SettingsModalProps) {
   const [draft, setDraft] = useState<DesktopSettings>(settings);
@@ -34,23 +46,196 @@ export default function SettingsModal({
   const [targetsPayload, setTargetsPayload] = useState<VisualTargetsPayload | null>(null);
   const [saving, setSaving] = useState(false);
 
+  // Backend LAN / profile helpers
+  const [profileName, setProfileName] = useState("");
+  const [serverTestMsg, setServerTestMsg] = useState<string | null>(null);
+  const [serverTestOk, setServerTestOk] = useState<boolean | null>(null);
+  const [testingServer, setTestingServer] = useState(false);
+
+  // LLM endpoint settings (fetched from connected backend)
+  const [llmLoaded, setLlmLoaded] = useState(false);
+  const [llmBaseUrl, setLlmBaseUrl] = useState("");
+  const [llmModel, setLlmModel] = useState("");
+  const [llmVisionUrl, setLlmVisionUrl] = useState("");
+  const [llmVisionModel, setLlmVisionModel] = useState("");
+  const [llmApiKey, setLlmApiKey] = useState("");
+  const [llmHasKey, setLlmHasKey] = useState(false);
+  const [llmClearKey, setLlmClearKey] = useState(false);
+  const [llmDirty, setLlmDirty] = useState(false);
+  const [llmTestMsg, setLlmTestMsg] = useState<string | null>(null);
+  const [llmTestOk, setLlmTestOk] = useState<boolean | null>(null);
+  const [testingLlm, setTestingLlm] = useState(false);
+
   useEffect(() => {
     if (!open) return;
     setDraft(settings);
+    setServerTestMsg(null);
+    setServerTestOk(null);
+    setProfileName("");
+    setLlmDirty(false);
+    setLlmApiKey("");
+    setLlmClearKey(false);
+    setLlmTestMsg(null);
+    setLlmTestOk(null);
     refreshLocalHardware();
-  }, [open, settings]);
+    if (connected) {
+      loadLlmConfig(settings.server_url);
+    } else {
+      setLlmLoaded(false);
+    }
+  }, [open, settings, connected]);
 
   async function refreshLocalHardware() {
     desktopCommands.listLocalDevices().then(setDevices).catch(() => {});
     desktopCommands.listLocalTargets().then(setTargetsPayload).catch(() => {});
   }
 
+  async function loadLlmConfig(serverUrl: string) {
+    try {
+      const cfg: LlmEndpointConfig = await serverApi.getLlmConfig(serverUrl);
+      setLlmBaseUrl(cfg.base_url);
+      setLlmModel(cfg.model);
+      setLlmVisionUrl(cfg.vision_base_url);
+      setLlmVisionModel(cfg.vision_model);
+      setLlmHasKey(cfg.has_api_key);
+      setLlmLoaded(true);
+    } catch {
+      setLlmLoaded(false);
+    }
+  }
+
   if (!open) return null;
+
+  async function handleTestBackend() {
+    const target = normalizeClientUrl(draft.server_url);
+    setTestingServer(true);
+    setServerTestMsg(null);
+    try {
+      const st = await serverApi.getStatus(target);
+      setServerTestOk(true);
+      const lanHint = st.network?.lan_url ? ` · LAN: ${st.network.lan_url}` : "";
+      setServerTestMsg(`Connected to ${st.host} (${st.platform})${lanHint}`);
+    } catch (err) {
+      setServerTestOk(false);
+      setServerTestMsg(err instanceof Error ? err.message : `Cannot reach ${target}`);
+    } finally {
+      setTestingServer(false);
+    }
+  }
+
+  function handleAddProfile() {
+    const normalized = normalizeClientUrl(draft.server_url);
+    const label =
+      profileName.trim() ||
+      normalized.replace(/^https?:\/\//, "");
+    const existing = draft.saved_servers.filter((p) => p.url !== normalized);
+    setDraft({
+      ...draft,
+      server_url: normalized,
+      saved_servers: [...existing, { name: label, url: normalized }],
+    });
+    setProfileName("");
+    onToast(`Added profile "${label}"`);
+  }
+
+  function handleRemoveProfile(url: string) {
+    if (draft.saved_servers.length <= 1) {
+      onToast("Keep at least one saved server profile");
+      return;
+    }
+    setDraft({
+      ...draft,
+      saved_servers: draft.saved_servers.filter((p) => p.url !== url),
+    });
+  }
+
+  async function handleToggleLanHost(allowLan: boolean) {
+    try {
+      const res = await serverApi.updateLanConfig(settings.server_url, allowLan);
+      onRefreshStatus();
+      if (res.restart_required) {
+        onToast(
+          allowLan
+            ? `Saved HOST=0.0.0.0 in .env — restart backend to use ${res.lan_url || "LAN"}`
+            : "Saved HOST=127.0.0.1 in .env — restart backend to restrict to localhost"
+        );
+      } else {
+        onToast(`Backend already configured for ${res.configured_host}`);
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed updating backend host config");
+    }
+  }
+
+  async function applyLlmConfig(targetServerUrl: string) {
+    const trimmedBase = llmBaseUrl.trim();
+    if (!trimmedBase) {
+      throw new Error("LLM Base URL cannot be empty");
+    }
+    const payload: {
+      base_url: string;
+      model: string;
+      vision_base_url?: string;
+      vision_model?: string;
+      api_key?: string;
+      clear_api_key?: boolean;
+    } = {
+      base_url: trimmedBase,
+      model: llmModel.trim() || "local-model",
+      vision_base_url: llmVisionUrl.trim(),
+      vision_model: llmVisionModel.trim(),
+      clear_api_key: llmClearKey,
+    };
+    if (!llmClearKey && llmApiKey.trim()) {
+      payload.api_key = llmApiKey.trim();
+    }
+    const res = await serverApi.updateLlmConfig(targetServerUrl, payload);
+    setLlmBaseUrl(res.config.base_url);
+    setLlmModel(res.config.model);
+    setLlmVisionUrl(res.config.vision_base_url);
+    setLlmVisionModel(res.config.vision_model);
+    setLlmHasKey(res.config.has_api_key);
+    setLlmApiKey("");
+    setLlmClearKey(false);
+    setLlmDirty(false);
+    onRefreshLlmStatus();
+    return res;
+  }
+
+  async function handleTestAndApplyLlm() {
+    setTestingLlm(true);
+    setLlmTestMsg(null);
+    try {
+      const res = await applyLlmConfig(settings.server_url);
+      if (res.health.reachable) {
+        const modelName =
+          res.health.available_models?.[0] || res.health.configured_model || "connected";
+        setLlmTestOk(true);
+        setLlmTestMsg(`Connected to ${res.health.base_url} (${modelName})`);
+      } else {
+        setLlmTestOk(false);
+        setLlmTestMsg(res.health.error || `Saved, but ${res.health.base_url} is unreachable`);
+      }
+    } catch (err) {
+      setLlmTestOk(false);
+      setLlmTestMsg(err instanceof Error ? err.message : "Failed updating LLM endpoint");
+    } finally {
+      setTestingLlm(false);
+    }
+  }
 
   async function handleSave() {
     setSaving(true);
     try {
-      await onSave(draft);
+      const normalizedServer = normalizeClientUrl(draft.server_url);
+      const nextDraft: DesktopSettings = {
+        ...draft,
+        server_url: normalizedServer,
+      };
+      if (connected && llmLoaded && llmDirty && normalizedServer === settings.server_url) {
+        await applyLlmConfig(settings.server_url);
+      }
+      await onSave(nextDraft);
       onToast("Settings saved");
       onClose();
     } catch (err) {
@@ -80,11 +265,13 @@ export default function SettingsModal({
     }
   }
 
+  const net = serverStatus?.network;
+
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 backdrop-blur-sm p-4">
       <div className="w-full max-w-xl rounded-2xl bg-[#11151f] border border-white/10 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         <div className="h-12 px-5 border-b border-white/[0.08] flex items-center justify-between">
-          <span className="text-sm font-medium text-zinc-100">Desktop &amp; Capture Settings</span>
+          <span className="text-sm font-medium text-zinc-100">Desktop &amp; Network Settings</span>
           <button
             type="button"
             onClick={onClose}
@@ -95,8 +282,251 @@ export default function SettingsModal({
         </div>
 
         <div className="p-5 overflow-y-auto space-y-5 text-xs">
-          {/* Local Audio & Visual Targets */}
+          {/* Backend Connection (SSH vs Wi-Fi LAN) */}
           <section className="space-y-3">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold flex items-center gap-1.5">
+                <Wifi className="w-3.5 h-3.5 text-emerald-400" />
+                <span>Backend Server (SSH Tunnel or Wi-Fi LAN)</span>
+              </h3>
+              {connected && net && (
+                <span className="text-[11px] text-zinc-400 font-mono">
+                  Bound: {net.bind_host}:{net.port}
+                </span>
+              )}
+            </div>
+
+            <div className="flex gap-2">
+              <input
+                value={draft.server_url}
+                disabled={sessionActive}
+                onChange={(e) => setDraft({ ...draft, server_url: e.target.value })}
+                placeholder="http://127.0.0.1:8765 or http://192.168.1.50:8765"
+                className="flex-1 h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none focus:border-emerald-500/60 disabled:opacity-50"
+              />
+              <button
+                type="button"
+                disabled={testingServer}
+                onClick={handleTestBackend}
+                className="h-8 px-3 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 cursor-pointer disabled:opacity-40"
+              >
+                {testingServer ? "Testing..." : "Test"}
+              </button>
+            </div>
+
+            {serverTestMsg && (
+              <p
+                className={
+                  serverTestOk
+                    ? "text-[11px] text-emerald-300"
+                    : "text-[11px] text-rose-300"
+                }
+              >
+                {serverTestMsg}
+              </p>
+            )}
+
+            {/* Quick-save profile */}
+            <div className="flex gap-2 items-center">
+              <input
+                value={profileName}
+                onChange={(e) => setProfileName(e.target.value)}
+                placeholder="Profile label (e.g. Mac Wi-Fi)"
+                className="flex-1 h-7 px-2.5 rounded-lg bg-black/25 border border-white/10 text-zinc-200 focus:outline-none"
+              />
+              <button
+                type="button"
+                onClick={handleAddProfile}
+                className="h-7 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-zinc-200 flex items-center gap-1 cursor-pointer"
+              >
+                <Plus className="w-3 h-3" />
+                <span>Save Profile</span>
+              </button>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {draft.saved_servers.map((prof) => {
+                const active = normalizeClientUrl(draft.server_url) === prof.url;
+                return (
+                  <div
+                    key={prof.url}
+                    className={[
+                      "h-7 pl-2.5 pr-1.5 rounded-lg border flex items-center gap-1.5 text-[11px]",
+                      active
+                        ? "bg-emerald-500/15 border-emerald-500/40 text-emerald-200"
+                        : "bg-white/[0.03] border-white/10 text-zinc-300",
+                    ].join(" ")}
+                  >
+                    <button
+                      type="button"
+                      disabled={sessionActive}
+                      onClick={() => setDraft({ ...draft, server_url: prof.url })}
+                      className="flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      title={prof.url}
+                    >
+                      {active && <Check className="w-3 h-3 text-emerald-400" />}
+                      <span>{prof.name}</span>
+                      <span className="text-zinc-500 font-mono">({prof.url.replace(/^https?:\/\//, "")})</span>
+                    </button>
+                    {draft.saved_servers.length > 1 && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveProfile(prof.url)}
+                        className="p-0.5 text-zinc-500 hover:text-rose-300 cursor-pointer"
+                        title="Remove profile"
+                      >
+                        <X className="w-3 h-3" />
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+
+            <p className="text-[11px] text-zinc-400">
+              Use <code className="text-zinc-300">http://127.0.0.1:8765</code> over SSH tunnel, or{" "}
+              <code className="text-zinc-300">http://&lt;mac-ip&gt;:8765</code> over Wi-Fi (start Mac server with{" "}
+              <code className="text-zinc-300">--lan</code>).
+            </p>
+
+            {connected && net && (
+              <div className="rounded-lg bg-black/25 border border-white/[0.07] p-2.5 flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] text-zinc-300 space-y-0.5">
+                  <div>
+                    Mac LAN URL:{" "}
+                    <span className="font-mono text-zinc-100">{net.lan_url || "Unavailable"}</span>
+                  </div>
+                  <div className="text-zinc-400">
+                    {net.allow_lan
+                      ? "Server currently accepts Wi-Fi LAN connections (0.0.0.0)."
+                      : "Server is currently bound to localhost only (127.0.0.1)."}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleToggleLanHost(!net.allow_lan)}
+                  className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 cursor-pointer"
+                >
+                  {net.allow_lan ? "Set Localhost in .env" : "Enable LAN in .env"}
+                </button>
+              </div>
+            )}
+          </section>
+
+          {/* Backend LLM Endpoint (Immediate Runtime Switch) */}
+          <section className="space-y-3 border-t border-white/[0.07] pt-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+                LLM Endpoint (Notes &amp; SRT Translation)
+              </h3>
+              {connected && llmLoaded && (
+                <button
+                  type="button"
+                  disabled={testingLlm}
+                  onClick={handleTestAndApplyLlm}
+                  className="text-emerald-300 hover:text-emerald-200 underline cursor-pointer disabled:opacity-40"
+                >
+                  {testingLlm ? "Testing..." : "Apply & Test LLM"}
+                </button>
+              )}
+            </div>
+
+            {!connected ? (
+              <p className="text-[11px] text-zinc-500">
+                Connect to the backend server above to view or edit its LLM endpoint URL.
+              </p>
+            ) : (
+              <>
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-zinc-400 mb-1">LLM Base URL (Wi-Fi or localhost)</label>
+                    <input
+                      value={llmBaseUrl}
+                      onChange={(e) => {
+                        setLlmBaseUrl(e.target.value);
+                        setLlmDirty(true);
+                      }}
+                      placeholder="http://127.0.0.1:9931/v1"
+                      className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-zinc-400 mb-1">LLM Model ID</label>
+                    <input
+                      value={llmModel}
+                      onChange={(e) => {
+                        setLlmModel(e.target.value);
+                        setLlmDirty(true);
+                      }}
+                      placeholder="local-model"
+                      className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
+                    />
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-zinc-400 mb-1">Vision Base URL (optional)</label>
+                    <input
+                      value={llmVisionUrl}
+                      onChange={(e) => {
+                        setLlmVisionUrl(e.target.value);
+                        setLlmDirty(true);
+                      }}
+                      placeholder="Same as LLM Base URL"
+                      className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-zinc-400 mb-1">
+                      API Key {llmHasKey && !llmClearKey ? "(saved)" : "(optional)"}
+                    </label>
+                    <div className="flex gap-1.5">
+                      <input
+                        type="password"
+                        value={llmApiKey}
+                        onChange={(e) => {
+                          setLlmApiKey(e.target.value);
+                          setLlmClearKey(false);
+                          setLlmDirty(true);
+                        }}
+                        placeholder={llmHasKey && !llmClearKey ? "Enter new key to replace" : "Optional Bearer token"}
+                        className="flex-1 h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
+                      />
+                      {llmHasKey && !llmClearKey && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLlmClearKey(true);
+                            setLlmApiKey("");
+                            setLlmDirty(true);
+                          }}
+                          className="h-8 px-2 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/10 text-zinc-300 cursor-pointer"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                {llmTestMsg && (
+                  <p
+                    className={
+                      llmTestOk
+                        ? "text-[11px] text-emerald-300"
+                        : "text-[11px] text-amber-300"
+                    }
+                  >
+                    {llmTestMsg}
+                  </p>
+                )}
+              </>
+            )}
+          </section>
+
+          {/* Local Audio & Visual Targets */}
+          <section className="space-y-3 border-t border-white/[0.07] pt-4">
             <div className="flex items-center justify-between">
               <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
                 Client Capture Hardware
@@ -331,7 +761,7 @@ export default function SettingsModal({
             <section className="space-y-2.5 border-t border-white/[0.07] pt-4">
               <div className="flex items-center justify-between">
                 <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
-                  Mac Server Memory &amp; Cache ({serverStatus.cache.total_human})
+                  Server Memory &amp; Cache ({serverStatus.cache.total_human})
                 </h3>
                 {serverStatus.model.loaded && (
                   <button

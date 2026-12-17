@@ -7,7 +7,9 @@ and can be overridden via environment variables or a local `.env` file.
 
 from __future__ import annotations
 
+import json
 import os
+import socket
 from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
@@ -60,6 +62,110 @@ def _env_str(env_map: dict[str, str], key: str, default: str) -> str:
     if raw is None or raw.strip() == "":
         return default
     return raw.strip()
+
+
+def detect_lan_ip() -> str | None:
+    """Return the host's primary outbound LAN IPv4 address if detectable."""
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        sock.close()
+        return ip
+    except Exception:
+        return None
+
+
+def normalize_llm_base_url(raw: str) -> str:
+    """Normalize an OpenAI-compatible base URL (scheme + no trailing slash)."""
+    cleaned = str(raw or "").strip().rstrip("/")
+    if not cleaned:
+        return ""
+    if not (cleaned.startswith("http://") or cleaned.startswith("https://")):
+        cleaned = f"http://{cleaned}"
+    return cleaned.rstrip("/")
+
+
+def runtime_settings_path(cache_dir: Path) -> Path:
+    """Return path to runtime UI-editable overrides inside `cache_dir`."""
+    return cache_dir / "runtime_settings.json"
+
+
+_RUNTIME_LLM_KEYS = (
+    "llm_base_url",
+    "llm_model",
+    "llm_vision_base_url",
+    "llm_vision_model",
+    "llm_api_key",
+)
+
+
+def load_runtime_llm_overrides(cache_dir: Path) -> dict[str, str]:
+    """Load persisted runtime LLM endpoint overrides if present."""
+    path = runtime_settings_path(cache_dir)
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict[str, str] = {}
+    for key in _RUNTIME_LLM_KEYS:
+        if key in data and isinstance(data[key], str):
+            out[key] = data[key]
+    return out
+
+
+def save_runtime_llm_overrides(cache_dir: Path, overrides: dict[str, str]) -> Path:
+    """Persist runtime LLM endpoint overrides into `cache_dir/runtime_settings.json`."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = runtime_settings_path(cache_dir)
+    existing: dict[str, str] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+        except Exception:
+            existing = {}
+    for key in _RUNTIME_LLM_KEYS:
+        if key in overrides:
+            existing[key] = str(overrides[key])
+    path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return path
+
+
+def update_env_host_setting(project_root: Path, host: str) -> Path:
+    """Update or insert `LOCAL_TRANSCRIBE_HOST` in `project_root/.env` preserving comments."""
+    env_file = project_root / ".env"
+    target_line = f"LOCAL_TRANSCRIBE_HOST={host}"
+    if env_file.is_file():
+        lines = env_file.read_text(encoding="utf-8").splitlines()
+    else:
+        example_file = project_root / ".env.example"
+        if example_file.is_file():
+            lines = example_file.read_text(encoding="utf-8").splitlines()
+        else:
+            lines = []
+
+    replaced = False
+    new_lines: list[str] = []
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("LOCAL_TRANSCRIBE_HOST="):
+            new_lines.append(target_line)
+            replaced = True
+        else:
+            new_lines.append(line)
+    if not replaced:
+        if new_lines and new_lines[-1].strip() != "":
+            new_lines.append("")
+        new_lines.append(target_line)
+
+    env_file.write_text("\n".join(new_lines) + "\n", encoding="utf-8")
+    return env_file
 
 
 @dataclass(frozen=True)
@@ -201,6 +307,11 @@ class Settings:
         if self.model_id and not any(m["id"] == self.model_id for m in stt_models):
             stt_models.append({"id": self.model_id, "label": self.model_id})
         return {
+            "server": {
+                "host": self.host,
+                "port": self.port,
+                "https": self.https,
+            },
             "model_id": self.model_id,
             "stt_models": stt_models,
             "language": self.language or "",
@@ -230,6 +341,9 @@ class Settings:
             "llm": {
                 "base_url": self.llm_base_url,
                 "model": self.llm_model,
+                "vision_base_url": self.llm_vision_base_url,
+                "vision_model": self.llm_vision_model,
+                "has_api_key": bool(self.llm_api_key.strip()),
                 "context_tokens": self.llm_context_tokens,
                 "reserved_output_tokens": self.llm_reserved_output_tokens,
                 "temperature": self.llm_temperature,
@@ -281,6 +395,35 @@ def load_settings(project_root: Path | None = None) -> Settings:
     raw_visual_mode = _env_str(env_map, "LOCAL_TRANSCRIBE_VISUAL_MODE_DEFAULT", "change").lower()
     visual_mode_default: Literal["change", "interval"] = (
         "interval" if raw_visual_mode == "interval" else "change"
+    )
+
+    runtime_overrides = load_runtime_llm_overrides(cache_path)
+    llm_base_url = (
+        normalize_llm_base_url(runtime_overrides["llm_base_url"])
+        if "llm_base_url" in runtime_overrides and runtime_overrides["llm_base_url"].strip()
+        else normalize_llm_base_url(
+            _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_BASE_URL", Settings.llm_base_url)
+        )
+    ) or Settings.llm_base_url
+    llm_api_key = (
+        runtime_overrides["llm_api_key"]
+        if "llm_api_key" in runtime_overrides
+        else _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_API_KEY", "")
+    )
+    llm_model = (
+        runtime_overrides["llm_model"].strip() or "local-model"
+        if "llm_model" in runtime_overrides
+        else _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_MODEL", "local-model")
+    )
+    llm_vision_base_url = (
+        normalize_llm_base_url(runtime_overrides["llm_vision_base_url"])
+        if "llm_vision_base_url" in runtime_overrides
+        else normalize_llm_base_url(_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_VISION_BASE_URL", ""))
+    )
+    llm_vision_model = (
+        runtime_overrides["llm_vision_model"].strip()
+        if "llm_vision_model" in runtime_overrides
+        else _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_VISION_MODEL", "")
     )
 
     settings = Settings(
@@ -341,15 +484,11 @@ def load_settings(project_root: Path | None = None) -> Settings:
         max_upload_mb=_env_int(env_map, "LOCAL_TRANSCRIBE_MAX_UPLOAD_MB", 2048),
         ffmpeg_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFPROBE_BIN", "ffprobe"),
-        llm_base_url=_env_str(
-            env_map, "LOCAL_TRANSCRIBE_LLM_BASE_URL", Settings.llm_base_url
-        ).rstrip("/"),
-        llm_api_key=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_API_KEY", ""),
-        llm_model=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_MODEL", "local-model"),
-        llm_vision_base_url=_env_str(
-            env_map, "LOCAL_TRANSCRIBE_LLM_VISION_BASE_URL", ""
-        ).rstrip("/"),
-        llm_vision_model=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_VISION_MODEL", ""),
+        llm_base_url=llm_base_url,
+        llm_api_key=llm_api_key,
+        llm_model=llm_model,
+        llm_vision_base_url=llm_vision_base_url,
+        llm_vision_model=llm_vision_model,
         llm_timeout_sec=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TIMEOUT_SEC", 180.0),
         llm_context_tokens=max(
             2048, _env_int(env_map, "LOCAL_TRANSCRIBE_LLM_CONTEXT_TOKENS", 16384)

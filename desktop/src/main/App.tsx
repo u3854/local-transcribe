@@ -708,9 +708,11 @@ export default function App() {
         settings={state.settings}
         serverStatus={serverStatus}
         connected={state.connected}
+        sessionActive={state.session_state !== "idle"}
         onClose={() => setSettingsOpen(false)}
         onSave={handleSaveSettings}
         onRefreshStatus={() => refreshServerMeta(state.server_url)}
+        onRefreshLlmStatus={() => refreshLlmStatus(state.server_url)}
         onToast={showToast}
       />
 

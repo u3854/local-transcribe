@@ -1546,6 +1546,70 @@ async function refreshSrtJobs() {
 }
 
 /* --- Phase 2: LLM Status, Notes & SRT Translation --- */
+async function loadLlmEndpointConfig() {
+  try {
+    const res = await fetch("/api/llm/config");
+    if (!res.ok) return;
+    const cfg = await res.json();
+    $("llm-base-url-input").value = cfg.base_url || "";
+    $("llm-model-input").value = cfg.model || "";
+    $("llm-vision-url-input").value = cfg.vision_base_url || "";
+    $("llm-api-key-input").value = "";
+    $("llm-api-key-input").placeholder = cfg.has_api_key
+      ? "Saved (enter new key to replace)"
+      : "Optional Bearer token";
+  } catch {
+    // Ignore transient config load failures
+  }
+}
+
+async function saveLlmEndpointConfig({ clearApiKey = false } = {}) {
+  const baseUrl = $("llm-base-url-input").value.trim();
+  const model = $("llm-model-input").value.trim() || "local-model";
+  const visionUrl = $("llm-vision-url-input").value.trim();
+  const apiKeyRaw = $("llm-api-key-input").value;
+  if (!baseUrl) {
+    showToast("LLM Base URL is required", true);
+    return;
+  }
+  const body = {
+    base_url: baseUrl,
+    model,
+    vision_base_url: visionUrl,
+    clear_api_key: clearApiKey,
+  };
+  if (!clearApiKey && apiKeyRaw.trim()) {
+    body.api_key = apiKeyRaw.trim();
+  }
+  try {
+    const res = await fetch("/api/llm/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json();
+    if (!res.ok) {
+      showToast(data.detail || "Failed updating LLM endpoint", true);
+      return;
+    }
+    await loadLlmEndpointConfig();
+    const health = data.health || {};
+    const pill = $("llm-status-pill");
+    if (health.reachable) {
+      const activeModel = (health.available_models && health.available_models[0]) || health.configured_model;
+      pill.textContent = `LLM ready (${activeModel})`;
+      pill.className = "pill";
+      showToast(`LLM updated & connected: ${health.base_url}`);
+    } else {
+      pill.textContent = "LLM unreachable";
+      pill.className = "pill pill-muted";
+      showToast(health.error || `Saved ${data.config?.base_url}, but endpoint is unreachable`, true);
+    }
+  } catch (err) {
+    showToast(`Failed saving LLM endpoint: ${err.message}`, true);
+  }
+}
+
 async function checkLlmStatus({ silent = false } = {}) {
   const pill = $("llm-status-pill");
   try {
@@ -2556,6 +2620,7 @@ function bindEvents() {
     const panel = $("notes-panel");
     panel.hidden = !panel.hidden;
     if (!panel.hidden) {
+      await loadLlmEndpointConfig();
       await checkLlmStatus({ silent: true });
       const sid = activeNotesTargetSessionId();
       if (sid) await refreshSessionNotes(sid);
@@ -2564,6 +2629,15 @@ function bindEvents() {
   $("close-notes-panel-btn").addEventListener("click", () => {
     $("notes-panel").hidden = true;
   });
+  $("toggle-llm-config-btn").addEventListener("click", async () => {
+    const box = $("llm-config-box");
+    box.hidden = !box.hidden;
+    if (!box.hidden) {
+      await loadLlmEndpointConfig();
+    }
+  });
+  $("save-llm-config-btn").addEventListener("click", () => saveLlmEndpointConfig({ clearApiKey: false }));
+  $("clear-llm-key-btn").addEventListener("click", () => saveLlmEndpointConfig({ clearApiKey: true }));
   $("check-llm-btn").addEventListener("click", () => checkLlmStatus({ silent: false }));
   $("note-include-visuals").addEventListener("change", () => {
     const enabled = $("note-include-visuals").checked;

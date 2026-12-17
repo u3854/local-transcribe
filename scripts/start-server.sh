@@ -12,6 +12,7 @@ Starts only the isolated backend + static Web UI (LocalTranscribeServer.app).
 
 Common options (forwarded to 'local-transcribe server-app'):
   --host HOST        Bind host (e.g. 0.0.0.0 for LAN access)
+  --lan              Shortcut for --host 0.0.0.0 (Wi-Fi / LAN access)
   --port PORT        Bind port (default: 8765)
   --https            Serve over HTTPS with a self-signed cert
   --preload          Preload Whisper model on startup

@@ -3,6 +3,8 @@ mod client;
 mod config;
 mod macos_window;
 mod visual;
+#[cfg(target_os = "windows")]
+mod windows_window;
 
 use std::path::{Path, PathBuf};
 use serde::Serialize;
@@ -343,7 +345,10 @@ pub fn run() {
             app.manage(manager);
 
             if let Some(overlay) = app.get_webview_window("overlay") {
+                #[cfg(target_os = "macos")]
                 macos_window::configure_overlay_window(&overlay);
+                #[cfg(target_os = "windows")]
+                windows_window::configure_overlay_window(&overlay);
             }
 
             if let Err(err) = register_shortcuts_from_settings(&handle, &initial_settings) {

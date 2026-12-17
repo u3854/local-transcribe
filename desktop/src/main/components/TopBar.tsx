@@ -41,6 +41,7 @@ export default function TopBar({
   const [serverInput, setServerInput] = useState(state.server_url);
 
   const isActive = state.session_state !== "idle";
+  const isMac = (state.platform ?? "macos") === "macos";
   const currentModelId = serverStatus?.model?.model_id ?? "";
   const models = modelPresets.length
     ? modelPresets
@@ -57,7 +58,10 @@ export default function TopBar({
   return (
     <header
       data-tauri-drag-region
-      className="h-12 shrink-0 border-b border-white/[0.07] bg-[#0f1219]/90 backdrop-blur-md pl-20 pr-3 flex items-center justify-between gap-2 select-none relative z-30 min-w-0 overflow-hidden"
+      className={[
+        "h-12 shrink-0 border-b border-white/[0.07] bg-[#0f1219]/90 backdrop-blur-md pr-3 flex items-center justify-between gap-2 select-none relative z-30 min-w-0 overflow-hidden",
+        isMac ? "pl-20" : "pl-3",
+      ].join(" ")}
     >
       {/* Left: Server Status + Meeting/System Mode */}
       <div className="flex items-center gap-2 min-w-0">
@@ -78,7 +82,7 @@ export default function TopBar({
             />
             <span className="text-zinc-200 font-medium truncate max-w-[150px]">
               {state.connected
-                ? serverStatus?.host || "Mac Server"
+                ? serverStatus?.host || "Inference Server"
                 : "Offline"}
             </span>
           </button>
@@ -86,7 +90,7 @@ export default function TopBar({
           {serverOpen && (
             <div className="absolute left-0 top-9 w-80 rounded-xl bg-[#141821] border border-white/10 shadow-2xl p-3 z-50">
               <div className="text-[11px] uppercase tracking-wider text-zinc-400 font-medium mb-2">
-                Mac Inference Server
+                Backend Server (SSH or Wi-Fi LAN)
               </div>
               <div className="flex gap-1.5 mb-2.5">
                 <input
@@ -116,7 +120,10 @@ export default function TopBar({
                     onClick={() => applyServer(prof.url)}
                     className="w-full px-2 py-1.5 rounded-lg hover:bg-white/[0.06] text-left flex items-center justify-between text-xs text-zinc-300 disabled:opacity-40 cursor-pointer"
                   >
-                    <span className="truncate">{prof.url}</span>
+                    <div className="min-w-0">
+                      <div className="truncate text-zinc-200">{prof.name}</div>
+                      <div className="truncate text-[10px] text-zinc-500 font-mono">{prof.url}</div>
+                    </div>
                     {prof.url === state.server_url && (
                       <Check className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                     )}

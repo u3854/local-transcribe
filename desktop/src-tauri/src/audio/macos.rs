@@ -5,18 +5,13 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-use cpal::{SampleFormat, StreamConfig};
-
-use super::mixer::mix_to_pcm16_le;
+use super::mic::{spawn_mic_thread, TARGET_SAMPLE_RATE};
+use super::mixer::{spawn_mixer_thread, HOP_SAMPLES};
 use super::vad::MicSpeechGate;
 use super::{AudioCaptureHandle, LocalMeterPayload};
 use crate::config::AudioAppTarget;
-
-const TARGET_SAMPLE_RATE: usize = 16_000;
-const HOP_SAMPLES: usize = 800; // 50 ms at 16 kHz
 
 pub fn resolve_sidecar_path(bin_name: &str) -> Result<PathBuf, String> {
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
@@ -38,63 +33,6 @@ pub fn resolve_sidecar_path(bin_name: &str) -> Result<PathBuf, String> {
     Err(format!(
         "ScreenCaptureKit helper '{bin_name}' not found next to executable."
     ))
-}
-
-struct LinearResampler {
-    in_rate: f64,
-    out_rate: f64,
-    pos: f64,
-    prev_sample: Option<f32>,
-}
-
-impl LinearResampler {
-    fn new(in_rate: u32, out_rate: usize) -> Self {
-        Self {
-            in_rate: in_rate.max(1) as f64,
-            out_rate: out_rate.max(1) as f64,
-            pos: 0.0,
-            prev_sample: None,
-        }
-    }
-
-    fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        if input.is_empty() {
-            return Vec::new();
-        }
-        if (self.in_rate - self.out_rate).abs() < 1.0 {
-            return input.to_vec();
-        }
-
-        let step = self.in_rate / self.out_rate;
-        let mut combined = Vec::with_capacity(input.len() + 1);
-        let offset = if let Some(prev) = self.prev_sample {
-            combined.push(prev);
-            1.0
-        } else {
-            0.0
-        };
-        combined.extend_from_slice(input);
-
-        let mut p = self.pos + offset;
-        let max_idx = (combined.len() - 1) as f64;
-        let mut out = Vec::with_capacity(((input.len() as f64) / step).ceil() as usize + 2);
-
-        while p < max_idx {
-            let idx = p.floor() as usize;
-            let frac = (p - idx as f64) as f32;
-            let a = combined[idx];
-            let b = combined[idx + 1];
-            out.push(a + (b - a) * frac);
-            p += step;
-        }
-
-        self.prev_sample = combined.last().copied();
-        self.pos = p - (combined.len() - 1) as f64;
-        if self.pos < 0.0 {
-            self.pos = 0.0;
-        }
-        out
-    }
 }
 
 struct MacosCaptureHandle {
@@ -246,160 +184,6 @@ fn spawn_sc_audio(
     Ok(child)
 }
 
-fn spawn_mic_thread(
-    mic_device_name: Option<String>,
-    stop_flag: Arc<AtomicBool>,
-    mic_buf: Arc<Mutex<VecDeque<f32>>>,
-    on_error: Arc<dyn Fn(String) + Send + Sync>,
-) -> Result<JoinHandle<()>, String> {
-    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-    let thread_stop = Arc::clone(&stop_flag);
-
-    let handle = thread::spawn(move || {
-        let stop_flag = thread_stop;
-        let host = cpal::default_host();
-        let device = if let Some(ref target_name) = mic_device_name {
-            host.input_devices()
-                .ok()
-                .and_then(|mut list| {
-                    list.find(|d| d.name().ok().as_deref() == Some(target_name.as_str()))
-                })
-                .or_else(|| host.default_input_device())
-        } else {
-            host.default_input_device()
-        };
-
-        let Some(device) = device else {
-            let _ = init_tx.send(Err("No microphone input device available.".to_string()));
-            return;
-        };
-
-        let supported = match device.default_input_config() {
-            Ok(cfg) => cfg,
-            Err(e) => {
-                let _ = init_tx.send(Err(format!("Failed reading mic input config: {e}")));
-                return;
-            }
-        };
-
-        let channels = supported.channels().max(1) as usize;
-        let in_rate = supported.sample_rate().0;
-        let sample_format = supported.sample_format();
-        let config: StreamConfig = supported.into();
-
-        let resampler = Arc::new(Mutex::new(LinearResampler::new(
-            in_rate,
-            TARGET_SAMPLE_RATE,
-        )));
-
-        let push_mono = {
-            let mic_buf = Arc::clone(&mic_buf);
-            let resampler = Arc::clone(&resampler);
-            let stop_flag = Arc::clone(&stop_flag);
-            move |mono: &[f32]| {
-                if stop_flag.load(Ordering::Relaxed) {
-                    return;
-                }
-                let resampled = if let Ok(mut rs) = resampler.lock() {
-                    rs.process(mono)
-                } else {
-                    return;
-                };
-                if let Ok(mut buf) = mic_buf.lock() {
-                    buf.extend(resampled);
-                    while buf.len() > TARGET_SAMPLE_RATE * 3 {
-                        buf.pop_front();
-                    }
-                }
-            }
-        };
-
-        let err_cb_stream = Arc::clone(&on_error);
-        let stream_res = match sample_format {
-            SampleFormat::F32 => device.build_input_stream(
-                &config,
-                move |data: &[f32], _| {
-                    let mut mono = Vec::with_capacity(data.len() / channels + 1);
-                    for frame in data.chunks(channels) {
-                        let sum: f32 = frame.iter().copied().sum();
-                        mono.push(sum / frame.len().max(1) as f32);
-                    }
-                    push_mono(&mono);
-                },
-                move |err| err_cb_stream(format!("Mic stream error: {err}")),
-                None,
-            ),
-            SampleFormat::I16 => device.build_input_stream(
-                &config,
-                move |data: &[i16], _| {
-                    let mut mono = Vec::with_capacity(data.len() / channels + 1);
-                    for frame in data.chunks(channels) {
-                        let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                        mono.push(sum / frame.len().max(1) as f32);
-                    }
-                    push_mono(&mono);
-                },
-                move |err| err_cb_stream(format!("Mic stream error: {err}")),
-                None,
-            ),
-            SampleFormat::U16 => device.build_input_stream(
-                &config,
-                move |data: &[u16], _| {
-                    let mut mono = Vec::with_capacity(data.len() / channels + 1);
-                    for frame in data.chunks(channels) {
-                        let sum: f32 = frame
-                            .iter()
-                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                            .sum();
-                        mono.push(sum / frame.len().max(1) as f32);
-                    }
-                    push_mono(&mono);
-                },
-                move |err| err_cb_stream(format!("Mic stream error: {err}")),
-                None,
-            ),
-            other => {
-                let _ = init_tx.send(Err(format!("Unsupported mic sample format: {other:?}")));
-                return;
-            }
-        };
-
-        let stream = match stream_res {
-            Ok(s) => s,
-            Err(e) => {
-                let _ = init_tx.send(Err(format!(
-                    "Failed opening microphone stream (check Microphone permission): {e}"
-                )));
-                return;
-            }
-        };
-
-        if let Err(e) = stream.play() {
-            let _ = init_tx.send(Err(format!("Failed starting microphone stream: {e}")));
-            return;
-        }
-
-        let _ = init_tx.send(Ok(()));
-        while !stop_flag.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(50));
-        }
-        drop(stream);
-    });
-
-    match init_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(Ok(())) => Ok(handle),
-        Ok(Err(e)) => {
-            let _ = handle.join();
-            Err(e)
-        }
-        Err(_) => {
-            stop_flag.store(true, Ordering::SeqCst);
-            let _ = handle.join();
-            Err("Timed out initializing microphone input.".to_string())
-        }
-    }
-}
-
 pub fn start_macos_capture(
     mic_device_name: Option<String>,
     audio_app: Option<AudioAppTarget>,
@@ -451,63 +235,14 @@ pub fn start_macos_capture(
         }
     }
 
-    let mix_stop = Arc::clone(&stop_flag);
-    let mix_gate = Arc::clone(&gate);
-    let mix_mic = Arc::clone(&mic_buf);
-    let mix_sys = Arc::clone(&sys_buf);
-    let mixer_thread = thread::spawn(move || {
-        let mut last_meter = Instant::now();
-        while !mix_stop.load(Ordering::Relaxed) {
-            thread::sleep(Duration::from_millis(50));
-            if mix_stop.load(Ordering::Relaxed) {
-                break;
-            }
-
-            let sys_hop: Vec<f32> = if let Ok(mut sb) = mix_sys.lock() {
-                let take = sb.len().min(HOP_SAMPLES);
-                let mut v: Vec<f32> = sb.drain(..take).collect();
-                if v.len() < HOP_SAMPLES {
-                    v.resize(HOP_SAMPLES, 0.0);
-                }
-                v
-            } else {
-                vec![0.0; HOP_SAMPLES]
-            };
-
-            let mic_hop: Vec<f32> = if let Ok(mut mb) = mix_mic.lock() {
-                let take = mb.len().min(HOP_SAMPLES);
-                let mut v: Vec<f32> = mb.drain(..take).collect();
-                if v.len() < HOP_SAMPLES {
-                    v.resize(HOP_SAMPLES, 0.0);
-                }
-                v
-            } else {
-                vec![0.0; HOP_SAMPLES]
-            };
-
-            let (gated_mic, mic_rms, mic_speech, mic_armed_now) =
-                if let Ok(mut g) = mix_gate.lock() {
-                    let (out, rms, sp) = g.process_hop(&mic_hop);
-                    (out, rms, sp, g.is_armed())
-                } else {
-                    (vec![0.0; HOP_SAMPLES], 0.0, false, false)
-                };
-
-            let sys_rms = MicSpeechGate::compute_rms(&sys_hop);
-            let pcm16 = mix_to_pcm16_le(&gated_mic, &sys_hop, mic_armed_now);
-            pcm_arc(pcm16);
-
-            if last_meter.elapsed() >= Duration::from_millis(80) {
-                last_meter = Instant::now();
-                meter_arc(LocalMeterPayload {
-                    mic_rms,
-                    sys_rms,
-                    mic_speech,
-                    mic_armed: mic_armed_now,
-                });
-            }
-        }
-    });
+    let mixer_thread = spawn_mixer_thread(
+        Arc::clone(&stop_flag),
+        Arc::clone(&gate),
+        Arc::clone(&mic_buf),
+        Arc::clone(&sys_buf),
+        pcm_arc,
+        meter_arc,
+    );
     threads.push(mixer_thread);
 
     Ok(Box::new(MacosCaptureHandle {

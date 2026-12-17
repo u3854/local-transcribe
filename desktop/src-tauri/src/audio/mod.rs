@@ -1,8 +1,13 @@
+pub mod mic;
 pub mod mixer;
+pub mod resampler;
 pub mod vad;
 
 #[cfg(target_os = "macos")]
 pub mod macos;
+
+#[cfg(target_os = "windows")]
+pub mod windows;
 
 use serde::Serialize;
 
@@ -71,7 +76,20 @@ pub fn start_platform_capture(
             on_error,
         )
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    {
+        windows::start_windows_capture(
+            mic_device_name,
+            audio_app,
+            mic_armed,
+            vad_enabled,
+            vad_threshold,
+            on_pcm16,
+            on_meter,
+            on_error,
+        )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         let _ = (
             mic_device_name,

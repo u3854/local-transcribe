@@ -1,0 +1,529 @@
+use std::collections::VecDeque;
+use std::mem::{size_of, ManuallyDrop};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
+
+use cpal::traits::{DeviceTrait, HostTrait};
+use cpal::StreamConfig;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Media::Audio::{
+    ActivateAudioInterfaceAsync, IActivateAudioInterfaceAsyncOperation,
+    IActivateAudioInterfaceCompletionHandler, IActivateAudioInterfaceCompletionHandler_Impl,
+    IAudioCaptureClient, IAudioClient, AUDIOCLIENT_ACTIVATION_PARAMS,
+    AUDIOCLIENT_ACTIVATION_PARAMS_0, AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+    AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+    VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX,
+};
+use windows::Win32::Media::Multimedia::WAVE_FORMAT_IEEE_FLOAT;
+use windows::Win32::System::Com::StructuredStorage::{
+    PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+};
+use windows::Win32::System::Com::{
+    CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB, COINIT_MULTITHREADED,
+};
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows::Win32::System::Threading::{
+    CreateEventW, OpenProcess, QueryFullProcessImageNameW, SetEvent, WaitForSingleObject,
+    PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+};
+use windows::Win32::System::Variant::VT_BLOB;
+use windows_core::{implement, ComObject, Interface, Ref, Result as WinResult, HRESULT, PWSTR};
+
+use super::mic::{spawn_cpal_device_thread, spawn_mic_thread, TARGET_SAMPLE_RATE};
+use super::mixer::spawn_mixer_thread;
+use super::resampler::LinearResampler;
+use super::vad::MicSpeechGate;
+use super::{AudioCaptureHandle, LocalMeterPayload};
+use crate::config::AudioAppTarget;
+
+struct WindowsCaptureHandle {
+    stop_flag: Arc<AtomicBool>,
+    gate: Arc<Mutex<MicSpeechGate>>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl AudioCaptureHandle for WindowsCaptureHandle {
+    fn set_mic_armed(&self, armed: bool) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.set_armed(armed);
+        }
+    }
+
+    fn update_vad(&self, enabled: bool, threshold: f32) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.set_vad(enabled, threshold);
+        }
+    }
+
+    fn stop(mut self: Box<Self>) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        for handle in self.threads.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+struct ActivationHandler {
+    event: HANDLE,
+    result: Arc<Mutex<Option<WinResult<IAudioClient>>>>,
+}
+
+impl IAgileObject_Impl for ActivationHandler_Impl {}
+
+impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
+    #[allow(non_snake_case)]
+    fn ActivateCompleted(
+        &self,
+        activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+    ) -> WinResult<()> {
+        unsafe {
+            let res = (|| -> WinResult<IAudioClient> {
+                let op = activateoperation
+                    .as_ref()
+                    .ok_or_else(|| windows_core::Error::from(HRESULT(-1)))?;
+                let mut hr = HRESULT(0);
+                let mut iface = None;
+                op.GetActivateResult(&mut hr, &mut iface)?;
+                hr.ok()?;
+                let unknown = iface.ok_or_else(|| windows_core::Error::from(HRESULT(-1)))?;
+                unknown.cast::<IAudioClient>()
+            })();
+            if let Ok(mut guard) = self.result.lock() {
+                *guard = Some(res);
+            }
+            let _ = SetEvent(self.event);
+        }
+        Ok(())
+    }
+}
+
+fn process_exe_name(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 512];
+        let mut size = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut size,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || size == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..size as usize]);
+        Path::new(&full)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.to_ascii_lowercase())
+    }
+}
+
+fn resolve_target_pid(app: &AudioAppTarget) -> Option<u32> {
+    if app.process_id > 0 {
+        let pid = app.process_id as u32;
+        if let Some(exe) = process_exe_name(pid) {
+            if app.bundle_id.is_empty() || exe == app.bundle_id.to_ascii_lowercase() {
+                return Some(pid);
+            }
+        }
+    }
+    let want_exe = app.bundle_id.trim().to_ascii_lowercase();
+    if want_exe.is_empty() {
+        return None;
+    }
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut found: Option<u32> = None;
+        if Process32FirstW(snap, &mut entry).is_ok() {
+            loop {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                if exe == want_exe && entry.th32ProcessID != 0 {
+                    found = Some(entry.th32ProcessID);
+                    break;
+                }
+                if Process32NextW(snap, &mut entry).is_err() {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+        found
+    }
+}
+
+fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
+    unsafe {
+        let event = CreateEventW(None, true, false, None)
+            .map_err(|e| format!("CreateEventW failed: {e}"))?;
+
+        let shared_result: Arc<Mutex<Option<WinResult<IAudioClient>>>> = Arc::new(Mutex::new(None));
+        let handler_obj = ComObject::new(ActivationHandler {
+            event,
+            result: Arc::clone(&shared_result),
+        });
+        let handler: IActivateAudioInterfaceCompletionHandler = handler_obj.to_interface();
+
+        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+
+        let prop = PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+                        },
+                    },
+                }),
+            },
+        };
+
+        let op_res = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&prop),
+            &handler,
+        );
+        let _op = match op_res {
+            Ok(op) => op,
+            Err(e) => {
+                let _ = CloseHandle(event);
+                return Err(format!(
+                    "Process loopback unavailable (requires Windows 10 21H2+ / Windows 11): {e}"
+                ));
+            }
+        };
+
+        let wait_res = WaitForSingleObject(event, 4000);
+        let _ = CloseHandle(event);
+        if wait_res != WAIT_OBJECT_0 {
+            return Err("Timed out activating WASAPI process loopback.".to_string());
+        }
+
+        let taken = shared_result
+            .lock()
+            .ok()
+            .and_then(|mut g| g.take())
+            .ok_or_else(|| "Process loopback activation returned no result.".to_string())?;
+        taken.map_err(|e| format!("Process loopback activation failed: {e}"))
+    }
+}
+
+fn spawn_process_loopback_thread(
+    target_pid: u32,
+    stop_flag: Arc<AtomicBool>,
+    sys_buf: Arc<Mutex<VecDeque<f32>>>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<JoinHandle<()>, String> {
+    let (init_tx, init_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+    let thread_stop = Arc::clone(&stop_flag);
+
+    let handle = thread::spawn(move || {
+        unsafe {
+            let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let com_ok = com_hr.is_ok();
+
+            let client = match activate_process_loopback_client(target_pid) {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(e));
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                }
+            };
+
+            const IN_RATE: u32 = 48_000;
+            const CHANNELS: u16 = 2;
+            const BITS_PER_SAMPLE: u16 = 32;
+            let block_align = CHANNELS * (BITS_PER_SAMPLE / 8);
+            let wave_fmt = WAVEFORMATEX {
+                wFormatTag: WAVE_FORMAT_IEEE_FLOAT as u16,
+                nChannels: CHANNELS,
+                nSamplesPerSec: IN_RATE,
+                nAvgBytesPerSec: IN_RATE * block_align as u32,
+                nBlockAlign: block_align,
+                wBitsPerSample: BITS_PER_SAMPLE,
+                cbSize: 0,
+            };
+
+            if let Err(e) = client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                2_000_000, // 200 ms buffer (100-ns units)
+                0,
+                &wave_fmt,
+                None,
+            ) {
+                let _ = init_tx.send(Err(format!("IAudioClient::Initialize failed: {e}")));
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            }
+
+            let capture: IAudioCaptureClient = match client.GetService() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("GetService<IAudioCaptureClient> failed: {e}")));
+                    if com_ok {
+                        CoUninitialize();
+                    }
+                    return;
+                }
+            };
+
+            if let Err(e) = client.Start() {
+                let _ = init_tx.send(Err(format!("IAudioClient::Start failed: {e}")));
+                if com_ok {
+                    CoUninitialize();
+                }
+                return;
+            }
+
+            let _ = init_tx.send(Ok(()));
+
+            let mut resampler = LinearResampler::new(IN_RATE, TARGET_SAMPLE_RATE);
+            while !thread_stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_millis(12));
+                loop {
+                    let packet_frames = match capture.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(e) => {
+                            if !thread_stop.load(Ordering::Relaxed) {
+                                on_error(format!("WASAPI process capture error: {e}"));
+                            }
+                            break;
+                        }
+                    };
+                    if packet_frames == 0 {
+                        break;
+                    }
+
+                    let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                    let mut num_frames: u32 = 0;
+                    let mut flags: u32 = 0;
+                    if let Err(e) = capture.GetBuffer(
+                        &mut data_ptr,
+                        &mut num_frames,
+                        &mut flags,
+                        None,
+                        None,
+                    ) {
+                        if !thread_stop.load(Ordering::Relaxed) {
+                            on_error(format!("WASAPI GetBuffer error: {e}"));
+                        }
+                        break;
+                    }
+
+                    let n = num_frames as usize;
+                    if n > 0 {
+                        let mono = if (flags & AUDCLNT_BUFFERFLAGS_SILENT.0 as u32) != 0
+                            || data_ptr.is_null()
+                        {
+                            vec![0.0f32; n]
+                        } else {
+                            let samples = std::slice::from_raw_parts(
+                                data_ptr.cast::<f32>(),
+                                n * CHANNELS as usize,
+                            );
+                            let mut out = Vec::with_capacity(n);
+                            for frame in samples.chunks_exact(CHANNELS as usize) {
+                                out.push(0.5 * (frame[0] + frame[1]));
+                            }
+                            out
+                        };
+                        let resampled = resampler.process(&mono);
+                        if let Ok(mut buf) = sys_buf.lock() {
+                            buf.extend(resampled);
+                            while buf.len() > TARGET_SAMPLE_RATE * 3 {
+                                buf.pop_front();
+                            }
+                        }
+                    }
+
+                    let _ = capture.ReleaseBuffer(num_frames);
+                }
+            }
+
+            let _ = client.Stop();
+            if com_ok {
+                CoUninitialize();
+            }
+        }
+    });
+
+    match init_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(Ok(())) => Ok(handle),
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err("Timed out initializing WASAPI process loopback.".to_string())
+        }
+    }
+}
+
+fn spawn_default_output_loopback_thread(
+    stop_flag: Arc<AtomicBool>,
+    sys_buf: Arc<Mutex<VecDeque<f32>>>,
+    on_error: Arc<dyn Fn(String) + Send + Sync>,
+) -> Result<JoinHandle<()>, String> {
+    let host = cpal::default_host();
+    let device = host
+        .default_output_device()
+        .ok_or_else(|| "No Windows default audio output device available for WASAPI loopback.".to_string())?;
+    let supported = device
+        .default_output_config()
+        .map_err(|e| format!("Failed reading WASAPI output config: {e}"))?;
+    let sample_format = supported.sample_format();
+    let config: StreamConfig = supported.into();
+
+    spawn_cpal_device_thread(
+        device,
+        config,
+        sample_format,
+        "WASAPI Loopback",
+        stop_flag,
+        sys_buf,
+        on_error,
+    )
+}
+
+pub fn start_windows_capture(
+    mic_device_name: Option<String>,
+    audio_app: Option<AudioAppTarget>,
+    mic_armed: bool,
+    vad_enabled: bool,
+    vad_threshold: f32,
+    on_pcm16: Box<dyn Fn(Vec<u8>) + Send + Sync>,
+    on_meter: Box<dyn Fn(LocalMeterPayload) + Send + Sync>,
+    on_error: Box<dyn Fn(String) + Send + Sync>,
+) -> Result<Box<dyn AudioCaptureHandle>, String> {
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Mutex::new(MicSpeechGate::new(
+        mic_armed,
+        vad_enabled,
+        vad_threshold,
+    )));
+    let mic_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(TARGET_SAMPLE_RATE)));
+    let sys_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(TARGET_SAMPLE_RATE)));
+
+    let err_arc: Arc<dyn Fn(String) + Send + Sync> = Arc::from(on_error);
+    let pcm_arc: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::from(on_pcm16);
+    let meter_arc: Arc<dyn Fn(LocalMeterPayload) + Send + Sync> = Arc::from(on_meter);
+
+    let mut threads = Vec::new();
+
+    // System audio: per-process WASAPI loopback when an app is selected, falling back to All System Audio
+    let sys_handle = if let Some(ref app) = audio_app {
+        if let Some(pid) = resolve_target_pid(app) {
+            match spawn_process_loopback_thread(
+                pid,
+                Arc::clone(&stop_flag),
+                Arc::clone(&sys_buf),
+                Arc::clone(&err_arc),
+            ) {
+                Ok(h) => h,
+                Err(proc_err) => {
+                    err_arc(format!(
+                        "{proc_err} Falling back to All System Audio loopback."
+                    ));
+                    spawn_default_output_loopback_thread(
+                        Arc::clone(&stop_flag),
+                        Arc::clone(&sys_buf),
+                        Arc::clone(&err_arc),
+                    )?
+                }
+            }
+        } else {
+            err_arc(format!(
+                "'{}' is not currently running; capturing All System Audio instead.",
+                app.app_name
+            ));
+            spawn_default_output_loopback_thread(
+                Arc::clone(&stop_flag),
+                Arc::clone(&sys_buf),
+                Arc::clone(&err_arc),
+            )?
+        }
+    } else {
+        spawn_default_output_loopback_thread(
+            Arc::clone(&stop_flag),
+            Arc::clone(&sys_buf),
+            Arc::clone(&err_arc),
+        )?
+    };
+    threads.push(sys_handle);
+
+    // Microphone capture
+    match spawn_mic_thread(
+        mic_device_name,
+        Arc::clone(&stop_flag),
+        Arc::clone(&mic_buf),
+        Arc::clone(&err_arc),
+    ) {
+        Ok(h) => threads.push(h),
+        Err(e) => {
+            stop_flag.store(true, Ordering::SeqCst);
+            for h in threads.drain(..) {
+                let _ = h.join();
+            }
+            return Err(e);
+        }
+    }
+
+    // Shared 50 ms mixer loop
+    threads.push(spawn_mixer_thread(
+        Arc::clone(&stop_flag),
+        Arc::clone(&gate),
+        Arc::clone(&mic_buf),
+        Arc::clone(&sys_buf),
+        pcm_arc,
+        meter_arc,
+    ));
+
+    Ok(Box::new(WindowsCaptureHandle {
+        stop_flag,
+        gate,
+        threads,
+    }))
+}

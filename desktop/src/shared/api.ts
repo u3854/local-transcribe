@@ -4,6 +4,7 @@ import type {
   DesktopRuntimeState,
   DesktopSettings,
   InputDeviceInfo,
+  LlmEndpointConfig,
   LlmHealthStatus,
   LlmJobStatus,
   NoteRecord,
@@ -99,6 +100,37 @@ export const serverApi = {
   // Notes & LLM
   getLlmStatus: (serverUrl: string) =>
     apiJson<LlmHealthStatus>(serverUrl, "/api/llm/status"),
+  getLlmConfig: (serverUrl: string) =>
+    apiJson<LlmEndpointConfig>(serverUrl, "/api/llm/config"),
+  updateLlmConfig: (
+    serverUrl: string,
+    payload: {
+      base_url: string;
+      model: string;
+      vision_base_url?: string;
+      vision_model?: string;
+      api_key?: string;
+      clear_api_key?: boolean;
+    }
+  ) =>
+    apiJson<{ config: LlmEndpointConfig; health: LlmHealthStatus }>(serverUrl, "/api/llm/config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  updateLanConfig: (serverUrl: string, allowLan: boolean) =>
+    apiJson<{
+      bind_host: string;
+      configured_host: string;
+      allow_lan: boolean;
+      restart_required: boolean;
+      lan_ip: string | null;
+      lan_url: string | null;
+    }>(serverUrl, "/api/server/lan-config", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ allow_lan: allowLan }),
+    }),
   listNotes: (serverUrl: string, sessionId: string) =>
     apiJson<{ notes: NoteRecord[] }>(serverUrl, `/api/sessions/${sessionId}/notes`),
   startNotes: (

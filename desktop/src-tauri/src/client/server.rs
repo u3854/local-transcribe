@@ -20,6 +20,7 @@ use crate::visual;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DesktopRuntimeState {
+    pub platform: String,
     pub connected: bool,
     pub server_url: String,
     pub session_id: Option<String>,
@@ -72,6 +73,7 @@ impl InnerState {
 
     fn snapshot(&self) -> DesktopRuntimeState {
         DesktopRuntimeState {
+            platform: std::env::consts::OS.to_string(),
             connected: self.connected,
             server_url: self.settings.server_url.clone(),
             session_id: self.session_id.clone(),
@@ -757,6 +759,20 @@ impl BackendManager {
     pub async fn update_settings(&self, next: DesktopSettings) -> Result<DesktopRuntimeState, String> {
         let mut cleaned = next;
         cleaned.server_url = normalize_server_url(&cleaned.server_url);
+        if !cleaned
+            .saved_servers
+            .iter()
+            .any(|s| s.url == cleaned.server_url)
+        {
+            cleaned.saved_servers.push(crate::config::ServerProfile {
+                name: cleaned
+                    .server_url
+                    .trim_start_matches("http://")
+                    .trim_start_matches("https://")
+                    .to_string(),
+                url: cleaned.server_url.clone(),
+            });
+        }
 
         let server_changed = {
             let mut g = self.inner.lock().await;

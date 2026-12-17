@@ -1,0 +1,42 @@
+{
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Local Transcribe",
+        "url": "index.html",
+        "width": 980,
+        "height": 680,
+        "minWidth": 720,
+        "minHeight": 500,
+        "decorations": true,
+        "visible": true
+      },
+      {
+        "label": "overlay",
+        "title": "Local Transcribe HUD",
+        "url": "overlay.html",
+        "width": 176,
+        "height": 46,
+        "decorations": false,
+        "transparent": true,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "shadow": false,
+        "visible": true
+      }
+    ]
+  },
+  "bundle": {
+    "targets": ["nsis", "msi"],
+    "windows": {
+      "webviewInstallMode": {
+        "type": "downloadBootstrapper"
+      },
+      "nsis": {
+        "installMode": "currentUser"
+      }
+    }
+  }
+}

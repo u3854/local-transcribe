@@ -99,6 +99,16 @@ class LlmJobManager:
         with self._lock:
             return self._jobs.get(llm_job_id)
 
+    def has_active_job(self) -> bool:
+        """Return True when any LLM job is queued or running."""
+        with self._lock:
+            return any(j.status in ("queued", "running") for j in self._jobs.values())
+
+    def update_settings(self, settings: Settings) -> None:
+        """Update settings and underlying LLM client for future jobs."""
+        self.settings = settings
+        self.client.update_settings(settings)
+
     def get_job_trace(self, llm_job_id: str) -> dict[str, Any] | None:
         with self._lock:
             job = self._jobs.get(llm_job_id)

@@ -42,6 +42,7 @@ export interface DesktopSettings {
 }
 
 export interface DesktopRuntimeState {
+  platform?: string;
   connected: boolean;
   server_url: string;
   session_id: string | null;
@@ -145,6 +146,14 @@ export interface ServerStatus {
     jobs_count: number;
     uploads_count: number;
   };
+  network?: {
+    bind_host: string;
+    port: number;
+    https: boolean;
+    allow_lan: boolean;
+    lan_ip: string | null;
+    lan_url: string | null;
+  };
 }
 
 export interface NoteRecord {
@@ -162,7 +171,18 @@ export interface LlmHealthStatus {
   base_url?: string;
   configured_model?: string;
   available_models?: string[];
+  vision_base_url?: string;
+  vision_model?: string;
+  has_api_key?: boolean;
   error?: string | null;
+}
+
+export interface LlmEndpointConfig {
+  base_url: string;
+  model: string;
+  vision_base_url: string;
+  vision_model: string;
+  has_api_key: boolean;
 }
 
 export interface LlmJobStatus {

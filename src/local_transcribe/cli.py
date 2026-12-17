@@ -16,7 +16,7 @@ from local_transcribe.audio.server_capture import (
     ensure_sc_helper,
     list_input_devices,
 )
-from local_transcribe.config import Settings, get_settings
+from local_transcribe.config import Settings, detect_lan_ip, get_settings
 from local_transcribe.server.app import create_app
 from local_transcribe.server.isolated_app import (
     get_server_app_status,
@@ -27,17 +27,6 @@ from local_transcribe.stt.srt import extract_audio_wav, transcribe_wav_to_srt
 from local_transcribe.stt.whisper_engine import WhisperEngine
 from local_transcribe.visual.mac_capture import ensure_sc_screen_helper, list_capture_targets
 from local_transcribe.visual.video_frames import extract_video_keyframes
-
-
-def _detect_lan_ip() -> str | None:
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        sock.connect(("8.8.8.8", 80))
-        ip = sock.getsockname()[0]
-        sock.close()
-        return ip
-    except Exception:
-        return None
 
 
 def _ensure_self_signed_cert(settings: Settings) -> tuple[Path, Path]:
@@ -51,7 +40,7 @@ def _ensure_self_signed_cert(settings: Settings) -> tuple[Path, Path]:
         raise RuntimeError("openssl not found; cannot generate self-signed TLS cert.")
 
     settings.certs_dir.mkdir(parents=True, exist_ok=True)
-    lan_ip = _detect_lan_ip()
+    lan_ip = detect_lan_ip()
     san_entries = ["DNS:localhost", "IP:127.0.0.1"]
     if lan_ip:
         san_entries.append(f"IP:{lan_ip}")
@@ -83,7 +72,9 @@ def _ensure_self_signed_cert(settings: Settings) -> tuple[Path, Path]:
 
 def _collect_serve_args(args: argparse.Namespace) -> list[str]:
     forwarded: list[str] = []
-    if args.host:
+    if getattr(args, "lan", False):
+        forwarded.extend(["--host", "0.0.0.0"])
+    elif args.host:
         forwarded.extend(["--host", str(args.host)])
     if args.port:
         forwarded.extend(["--port", str(args.port)])
@@ -101,7 +92,7 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
         launch_server_app(settings, serve_args=_collect_serve_args(args), detach=False)
         return
 
-    host = args.host or settings.host
+    host = "0.0.0.0" if getattr(args, "lan", False) else (args.host or settings.host)
     port = args.port or settings.port
     use_https = args.https or settings.https
     keep_loaded = not args.no_keep_loaded if args.no_keep_loaded else settings.keep_model_loaded
@@ -112,7 +103,7 @@ def _cmd_serve(args: argparse.Namespace, settings: Settings) -> None:
     scheme = "https" if use_https else "http"
     print(f"local-transcribe listening on {scheme}://{host}:{port}")
     if host == "0.0.0.0":
-        lan_ip = _detect_lan_ip()
+        lan_ip = detect_lan_ip()
         if lan_ip:
             print(f"LAN URL: {scheme}://{lan_ip}:{port}")
     else:
@@ -239,6 +230,7 @@ def main() -> None:
 
     def add_serve_flags(p: argparse.ArgumentParser) -> None:
         p.add_argument("--host", default=None, help=f"Bind host (default: {settings.host})")
+        p.add_argument("--lan", action="store_true", help="Bind to 0.0.0.0 for local Wi-Fi / LAN access")
         p.add_argument("--port", type=int, default=None, help=f"Bind port (default: {settings.port})")
         p.add_argument("--https", action="store_true", help="Serve over HTTPS using a self-signed cert in ./.cache/certs/")
         p.add_argument("--preload", action="store_true", help="Load Whisper model immediately on server startup")

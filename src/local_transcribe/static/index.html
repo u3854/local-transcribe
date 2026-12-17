@@ -257,8 +257,37 @@
                 <span id="llm-status-pill" class="pill pill-muted">LLM: idle</span>
               </div>
               <div class="row-gap">
+                <button id="toggle-llm-config-btn" class="btn btn-ghost btn-sm" type="button">Endpoint</button>
                 <button id="check-llm-btn" class="btn btn-ghost btn-sm" type="button">Check LLM</button>
                 <button id="close-notes-panel-btn" class="btn btn-ghost btn-sm" type="button">Close</button>
+              </div>
+            </div>
+
+            <div id="llm-config-box" class="llm-config-box" hidden>
+              <div class="llm-form-grid">
+                <div class="field-inline">
+                  <label for="llm-base-url-input">LLM Base URL (e.g. LAN Wi-Fi or localhost)</label>
+                  <input id="llm-base-url-input" type="text" placeholder="http://127.0.0.1:9931/v1" />
+                </div>
+                <div class="field-inline">
+                  <label for="llm-model-input">LLM Model</label>
+                  <input id="llm-model-input" type="text" placeholder="local-model" />
+                </div>
+                <div class="field-inline">
+                  <label for="llm-vision-url-input">Vision Base URL (optional)</label>
+                  <input id="llm-vision-url-input" type="text" placeholder="Same as LLM Base URL" />
+                </div>
+                <div class="field-inline">
+                  <label for="llm-api-key-input">API Key (optional)</label>
+                  <input id="llm-api-key-input" type="password" placeholder="Leave blank to keep existing" />
+                </div>
+              </div>
+              <div class="row-between llm-config-actions">
+                <span id="llm-config-hint" class="muted small">Applies immediately without server restart.</span>
+                <div class="row-gap">
+                  <button id="clear-llm-key-btn" class="btn btn-ghost btn-sm" type="button">Clear Key</button>
+                  <button id="save-llm-config-btn" class="btn btn-primary btn-sm" type="button">Save &amp; Test</button>
+                </div>
               </div>
             </div>
 

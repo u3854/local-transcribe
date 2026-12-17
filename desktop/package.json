@@ -6,8 +6,9 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "build:helpers": "bash scripts/build-macos-helpers.sh",
+    "build:helpers": "node scripts/build-helpers.mjs",
     "build:app": "tauri build --debug --bundles app && bash ../scripts/sign-app.sh \"src-tauri/target/debug/bundle/macos/Local Transcribe.app\"",
+    "build:windows": "tauri build --bundles nsis,msi",
     "tauri": "tauri"
   },
   "dependencies": {

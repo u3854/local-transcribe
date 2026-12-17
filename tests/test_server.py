@@ -597,6 +597,98 @@ def test_server_system_audio_app_filter_forwarding(tmp_path: Path, monkeypatch) 
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
 
 
+def test_lan_and_runtime_llm_config_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from local_transcribe.llm.client import OpenAICompatClient
+    from local_transcribe.llm.jobs import LlmJob
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "gemma-4-lan"}]})
+
+    mock_client = OpenAICompatClient(settings, transport=httpx.MockTransport(handler))
+    app = create_app(settings, engine=DummyWhisperEngine(), llm_client=mock_client)
+
+    with TestClient(app) as client:
+        # Windows Tauri WebView2 origin + LAN origin CORS
+        for origin in ("http://tauri.localhost", "http://192.168.1.42:8765"):
+            r = client.get("/api/status", headers={"Origin": origin})
+            assert r.status_code == 200
+            assert r.headers.get("access-control-allow-origin") == origin
+
+        status_data = client.get("/api/status").json()
+        assert status_data["network"]["bind_host"] == "127.0.0.1"
+        assert status_data["network"]["allow_lan"] is False
+
+        # Initial LLM config
+        cfg0 = client.get("/api/llm/config").json()
+        assert cfg0["base_url"] == "http://127.0.0.1:9931/v1"
+        assert cfg0["has_api_key"] is False
+
+        # Update LLM config to LAN IP without restart
+        upd = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "192.168.1.55:9931/v1/",
+                "model": "gemma-4-lan",
+                "vision_base_url": "http://192.168.1.55:9932/v1",
+                "vision_model": "gemma-vision",
+                "api_key": "lan-key-123",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["base_url"] == "http://192.168.1.55:9931/v1"
+        assert body["config"]["model"] == "gemma-4-lan"
+        assert body["config"]["has_api_key"] is True
+        assert body["health"]["reachable"] is True
+        assert any(u == "http://192.168.1.55:9931/v1/models" for u in captured_urls)
+        assert mock_client.endpoint_config() == (
+            "http://192.168.1.55:9931/v1",
+            "gemma-4-lan",
+            "lan-key-123",
+        )
+
+        # Clear API key while preserving URL
+        cleared = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "http://192.168.1.55:9931/v1",
+                "model": "gemma-4-lan",
+                "clear_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["config"]["has_api_key"] is False
+
+        # Active LLM job blocks endpoint change with 409
+        app.state.llm_manager._jobs["active_job"] = LlmJob(
+            job_id="active_job",
+            kind="notes",
+            target_id="sess_1",
+            status="running",
+        )
+        blocked = client.post(
+            "/api/llm/config",
+            json={"base_url": "http://127.0.0.1:9931/v1", "model": "local-model"},
+        )
+        assert blocked.status_code == 409
+        app.state.llm_manager._jobs.pop("active_job", None)
+
+        # LAN host toggle writes .env and reports restart_required
+        lan_resp = client.post("/api/server/lan-config", json={"allow_lan": True})
+        assert lan_resp.status_code == 200
+        lan_body = lan_resp.json()
+        assert lan_body["configured_host"] == "0.0.0.0"
+        assert lan_body["restart_required"] is True
+        assert "LOCAL_TRANSCRIBE_HOST=0.0.0.0" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
 def test_whisper_model_presets_and_runtime_switching(tmp_path: Path, monkeypatch) -> None:
     from local_transcribe.stt.whisper_engine import WhisperEngine
 
@@ -649,6 +741,98 @@ def test_whisper_model_presets_and_runtime_switching(tmp_path: Path, monkeypatch
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
 
 
+def test_lan_and_runtime_llm_config_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from local_transcribe.llm.client import OpenAICompatClient
+    from local_transcribe.llm.jobs import LlmJob
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "gemma-4-lan"}]})
+
+    mock_client = OpenAICompatClient(settings, transport=httpx.MockTransport(handler))
+    app = create_app(settings, engine=DummyWhisperEngine(), llm_client=mock_client)
+
+    with TestClient(app) as client:
+        # Windows Tauri WebView2 origin + LAN origin CORS
+        for origin in ("http://tauri.localhost", "http://192.168.1.42:8765"):
+            r = client.get("/api/status", headers={"Origin": origin})
+            assert r.status_code == 200
+            assert r.headers.get("access-control-allow-origin") == origin
+
+        status_data = client.get("/api/status").json()
+        assert status_data["network"]["bind_host"] == "127.0.0.1"
+        assert status_data["network"]["allow_lan"] is False
+
+        # Initial LLM config
+        cfg0 = client.get("/api/llm/config").json()
+        assert cfg0["base_url"] == "http://127.0.0.1:9931/v1"
+        assert cfg0["has_api_key"] is False
+
+        # Update LLM config to LAN IP without restart
+        upd = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "192.168.1.55:9931/v1/",
+                "model": "gemma-4-lan",
+                "vision_base_url": "http://192.168.1.55:9932/v1",
+                "vision_model": "gemma-vision",
+                "api_key": "lan-key-123",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["base_url"] == "http://192.168.1.55:9931/v1"
+        assert body["config"]["model"] == "gemma-4-lan"
+        assert body["config"]["has_api_key"] is True
+        assert body["health"]["reachable"] is True
+        assert any(u == "http://192.168.1.55:9931/v1/models" for u in captured_urls)
+        assert mock_client.endpoint_config() == (
+            "http://192.168.1.55:9931/v1",
+            "gemma-4-lan",
+            "lan-key-123",
+        )
+
+        # Clear API key while preserving URL
+        cleared = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "http://192.168.1.55:9931/v1",
+                "model": "gemma-4-lan",
+                "clear_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["config"]["has_api_key"] is False
+
+        # Active LLM job blocks endpoint change with 409
+        app.state.llm_manager._jobs["active_job"] = LlmJob(
+            job_id="active_job",
+            kind="notes",
+            target_id="sess_1",
+            status="running",
+        )
+        blocked = client.post(
+            "/api/llm/config",
+            json={"base_url": "http://127.0.0.1:9931/v1", "model": "local-model"},
+        )
+        assert blocked.status_code == 409
+        app.state.llm_manager._jobs.pop("active_job", None)
+
+        # LAN host toggle writes .env and reports restart_required
+        lan_resp = client.post("/api/server/lan-config", json={"allow_lan": True})
+        assert lan_resp.status_code == 200
+        lan_body = lan_resp.json()
+        assert lan_body["configured_host"] == "0.0.0.0"
+        assert lan_body["restart_required"] is True
+        assert "LOCAL_TRANSCRIBE_HOST=0.0.0.0" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
 def test_session_naming_rename_and_export_filenames(tmp_path: Path, monkeypatch) -> None:
     import zipfile
     from io import BytesIO
@@ -692,6 +876,98 @@ def test_session_naming_rename_and_export_filenames(tmp_path: Path, monkeypatch)
             # Stop session before renaming/exporting post-stop
             ws.send_json({"action": "stop"})
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
+
+
+def test_lan_and_runtime_llm_config_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from local_transcribe.llm.client import OpenAICompatClient
+    from local_transcribe.llm.jobs import LlmJob
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "gemma-4-lan"}]})
+
+    mock_client = OpenAICompatClient(settings, transport=httpx.MockTransport(handler))
+    app = create_app(settings, engine=DummyWhisperEngine(), llm_client=mock_client)
+
+    with TestClient(app) as client:
+        # Windows Tauri WebView2 origin + LAN origin CORS
+        for origin in ("http://tauri.localhost", "http://192.168.1.42:8765"):
+            r = client.get("/api/status", headers={"Origin": origin})
+            assert r.status_code == 200
+            assert r.headers.get("access-control-allow-origin") == origin
+
+        status_data = client.get("/api/status").json()
+        assert status_data["network"]["bind_host"] == "127.0.0.1"
+        assert status_data["network"]["allow_lan"] is False
+
+        # Initial LLM config
+        cfg0 = client.get("/api/llm/config").json()
+        assert cfg0["base_url"] == "http://127.0.0.1:9931/v1"
+        assert cfg0["has_api_key"] is False
+
+        # Update LLM config to LAN IP without restart
+        upd = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "192.168.1.55:9931/v1/",
+                "model": "gemma-4-lan",
+                "vision_base_url": "http://192.168.1.55:9932/v1",
+                "vision_model": "gemma-vision",
+                "api_key": "lan-key-123",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["base_url"] == "http://192.168.1.55:9931/v1"
+        assert body["config"]["model"] == "gemma-4-lan"
+        assert body["config"]["has_api_key"] is True
+        assert body["health"]["reachable"] is True
+        assert any(u == "http://192.168.1.55:9931/v1/models" for u in captured_urls)
+        assert mock_client.endpoint_config() == (
+            "http://192.168.1.55:9931/v1",
+            "gemma-4-lan",
+            "lan-key-123",
+        )
+
+        # Clear API key while preserving URL
+        cleared = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "http://192.168.1.55:9931/v1",
+                "model": "gemma-4-lan",
+                "clear_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["config"]["has_api_key"] is False
+
+        # Active LLM job blocks endpoint change with 409
+        app.state.llm_manager._jobs["active_job"] = LlmJob(
+            job_id="active_job",
+            kind="notes",
+            target_id="sess_1",
+            status="running",
+        )
+        blocked = client.post(
+            "/api/llm/config",
+            json={"base_url": "http://127.0.0.1:9931/v1", "model": "local-model"},
+        )
+        assert blocked.status_code == 409
+        app.state.llm_manager._jobs.pop("active_job", None)
+
+        # LAN host toggle writes .env and reports restart_required
+        lan_resp = client.post("/api/server/lan-config", json={"allow_lan": True})
+        assert lan_resp.status_code == 200
+        lan_body = lan_resp.json()
+        assert lan_body["configured_host"] == "0.0.0.0"
+        assert lan_body["restart_required"] is True
+        assert "LOCAL_TRANSCRIBE_HOST=0.0.0.0" in (tmp_path / ".env").read_text(encoding="utf-8")
 
         txt_resp = client.get(f"/api/sessions/{sid}/export?fmt=txt")
         assert txt_resp.status_code == 200
@@ -766,3 +1042,95 @@ def test_cors_and_ws_update_source(tmp_path: Path, monkeypatch) -> None:
 
             ws.send_json({"action": "stop"})
             _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")
+
+
+def test_lan_and_runtime_llm_config_endpoints(tmp_path: Path, monkeypatch) -> None:
+    import httpx
+    from local_transcribe.llm.client import OpenAICompatClient
+    from local_transcribe.llm.jobs import LlmJob
+
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+
+    captured_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured_urls.append(str(request.url))
+        return httpx.Response(200, json={"data": [{"id": "gemma-4-lan"}]})
+
+    mock_client = OpenAICompatClient(settings, transport=httpx.MockTransport(handler))
+    app = create_app(settings, engine=DummyWhisperEngine(), llm_client=mock_client)
+
+    with TestClient(app) as client:
+        # Windows Tauri WebView2 origin + LAN origin CORS
+        for origin in ("http://tauri.localhost", "http://192.168.1.42:8765"):
+            r = client.get("/api/status", headers={"Origin": origin})
+            assert r.status_code == 200
+            assert r.headers.get("access-control-allow-origin") == origin
+
+        status_data = client.get("/api/status").json()
+        assert status_data["network"]["bind_host"] == "127.0.0.1"
+        assert status_data["network"]["allow_lan"] is False
+
+        # Initial LLM config
+        cfg0 = client.get("/api/llm/config").json()
+        assert cfg0["base_url"] == "http://127.0.0.1:9931/v1"
+        assert cfg0["has_api_key"] is False
+
+        # Update LLM config to LAN IP without restart
+        upd = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "192.168.1.55:9931/v1/",
+                "model": "gemma-4-lan",
+                "vision_base_url": "http://192.168.1.55:9932/v1",
+                "vision_model": "gemma-vision",
+                "api_key": "lan-key-123",
+            },
+        )
+        assert upd.status_code == 200
+        body = upd.json()
+        assert body["config"]["base_url"] == "http://192.168.1.55:9931/v1"
+        assert body["config"]["model"] == "gemma-4-lan"
+        assert body["config"]["has_api_key"] is True
+        assert body["health"]["reachable"] is True
+        assert any(u == "http://192.168.1.55:9931/v1/models" for u in captured_urls)
+        assert mock_client.endpoint_config() == (
+            "http://192.168.1.55:9931/v1",
+            "gemma-4-lan",
+            "lan-key-123",
+        )
+
+        # Clear API key while preserving URL
+        cleared = client.post(
+            "/api/llm/config",
+            json={
+                "base_url": "http://192.168.1.55:9931/v1",
+                "model": "gemma-4-lan",
+                "clear_api_key": True,
+            },
+        )
+        assert cleared.status_code == 200
+        assert cleared.json()["config"]["has_api_key"] is False
+
+        # Active LLM job blocks endpoint change with 409
+        app.state.llm_manager._jobs["active_job"] = LlmJob(
+            job_id="active_job",
+            kind="notes",
+            target_id="sess_1",
+            status="running",
+        )
+        blocked = client.post(
+            "/api/llm/config",
+            json={"base_url": "http://127.0.0.1:9931/v1", "model": "local-model"},
+        )
+        assert blocked.status_code == 409
+        app.state.llm_manager._jobs.pop("active_job", None)
+
+        # LAN host toggle writes .env and reports restart_required
+        lan_resp = client.post("/api/server/lan-config", json={"allow_lan": True})
+        assert lan_resp.status_code == 200
+        lan_body = lan_resp.json()
+        assert lan_body["configured_host"] == "0.0.0.0"
+        assert lan_body["restart_required"] is True
+        assert "LOCAL_TRANSCRIBE_HOST=0.0.0.0" in (tmp_path / ".env").read_text(encoding="utf-8")

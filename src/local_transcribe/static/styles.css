@@ -899,6 +899,21 @@ select, input[type="text"] {
 .llm-drawer[hidden] {
   display: none;
 }
+.llm-config-box {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.llm-config-box[hidden] {
+  display: none;
+}
+.llm-config-actions {
+  margin-top: 2px;
+}
 .llm-drawer-head {
   gap: 8px;
 }
