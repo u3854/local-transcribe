@@ -521,6 +521,7 @@ impl BackendManager {
         let app_for_meter = self.app.clone();
         let app_for_err = self.app.clone();
         let tx_for_audio = ws_tx.clone();
+        crate::diag::log("[server] start_session spawning platform capture");
 
         let capture_handle = tokio::task::spawn_blocking(move || {
             audio::start_platform_capture(

@@ -38,6 +38,7 @@ export interface DesktopSettings {
   mic_gate_behavior: MicGateBehavior;
   mic_vad_enabled: boolean;
   mic_vad_threshold: number;
+  accent_color?: string;
   shortcuts: ShortcutSettings;
 }
 

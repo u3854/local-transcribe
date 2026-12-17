@@ -1,6 +1,7 @@
 mod audio;
 mod client;
 mod config;
+mod diag;
 mod macos_window;
 mod visual;
 #[cfg(target_os = "windows")]
@@ -339,6 +340,7 @@ pub fn run() {
         })
         .setup(|app| {
             let handle = app.handle().clone();
+            diag::init(&handle);
             let manager = BackendManager::new(handle.clone());
             manager.start_background_tasks();
             let initial_settings = config::load_settings(&handle);

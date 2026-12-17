@@ -11,13 +11,13 @@ try {
         npm ci
     }
 
-    Write-Host "Building Local Transcribe Windows installers (NSIS .exe + MSI)..."
+    Write-Host "Building Local Transcribe Windows installer (NSIS .exe)..."
     npm run build:windows
 
     $BundleRoot = Join-Path $DesktopDir "src-tauri\target\release\bundle"
     Write-Host ""
-    Write-Host "Installers generated under: $BundleRoot"
-    Get-ChildItem -Path $BundleRoot -Recurse -Include *.exe,*.msi | ForEach-Object {
+    Write-Host "Installer generated under: $BundleRoot"
+    Get-ChildItem -Path $BundleRoot -Recurse -Include *.exe | ForEach-Object {
         Write-Host "  - $($_.FullName)"
     }
 } finally {

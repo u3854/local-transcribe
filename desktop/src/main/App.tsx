@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { desktopCommands, formatClock, serverApi } from "../shared/api";
+import { applyAccentColor } from "../shared/theme";
 import type {
   CaptureMode,
   DesktopRuntimeState,
@@ -94,6 +95,10 @@ export default function App() {
       // server offline
     }
   }
+
+  useEffect(() => {
+    applyAccentColor(state?.settings.accent_color);
+  }, [state?.settings.accent_color]);
 
   useEffect(() => {
     desktopCommands

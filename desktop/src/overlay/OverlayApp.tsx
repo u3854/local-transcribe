@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Camera, GripVertical, Maximize2, Mic, MicOff, Play, Square } from "lucide-react";
 import { desktopCommands, formatClock } from "../shared/api";
+import { applyAccentColor } from "../shared/theme";
 import type { DesktopRuntimeState, LocalMeterPayload } from "../shared/types";
 
 export default function OverlayApp() {
@@ -10,6 +11,10 @@ export default function OverlayApp() {
   const [meter, setMeter] = useState<LocalMeterPayload | null>(null);
   const [grabFlash, setGrabFlash] = useState(false);
   const [busyGrab, setBusyGrab] = useState(false);
+
+  useEffect(() => {
+    applyAccentColor(state?.settings.accent_color);
+  }, [state?.settings.accent_color]);
 
   useEffect(() => {
     desktopCommands.getState().then(setState).catch(() => {});
@@ -82,7 +87,7 @@ export default function OverlayApp() {
           "h-[38px] w-full rounded-full px-1.5 flex items-center justify-between gap-1",
           "bg-[#0e1118]/92 backdrop-blur-xl border transition-colors duration-200",
           grabFlash
-            ? "border-emerald-400/90 shadow-[0_0_16px_rgba(16,185,129,0.45)]"
+            ? "border-emerald-400/90 shadow-[0_0_16px_color-mix(in_srgb,var(--color-emerald-400)_45%,transparent)]"
             : isActive
               ? "border-white/15 shadow-[0_8px_24px_rgba(0,0,0,0.55)]"
               : "border-white/10 shadow-[0_8px_24px_rgba(0,0,0,0.45)]",
@@ -173,7 +178,7 @@ export default function OverlayApp() {
             "h-7 w-7 rounded-full flex items-center justify-center transition-all cursor-pointer border",
             micArmed
               ? micSpeaking
-                ? "bg-emerald-500/30 border-emerald-400 text-emerald-200 shadow-[0_0_10px_rgba(16,185,129,0.45)]"
+                ? "bg-emerald-500/30 border-emerald-400 text-emerald-200 shadow-[0_0_10px_color-mix(in_srgb,var(--color-emerald-400)_45%,transparent)]"
                 : "bg-emerald-500/15 border-emerald-500/35 text-emerald-300 hover:bg-emerald-500/25"
               : "bg-white/[0.04] border-white/10 text-zinc-500 hover:text-zinc-300 hover:bg-white/[0.08]",
           ].join(" ")}

@@ -77,6 +77,10 @@ impl Default for ShortcutSettings {
     }
 }
 
+fn default_accent_color() -> String {
+    "mint".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
@@ -91,6 +95,8 @@ pub struct DesktopSettings {
     pub mic_gate_behavior: MicGateBehavior,
     pub mic_vad_enabled: bool,
     pub mic_vad_threshold: f32,
+    #[serde(default = "default_accent_color")]
+    pub accent_color: String,
     pub shortcuts: ShortcutSettings,
 }
 
@@ -111,6 +117,7 @@ impl Default for DesktopSettings {
             mic_gate_behavior: MicGateBehavior::Toggle,
             mic_vad_enabled: true,
             mic_vad_threshold: 0.012,
+            accent_color: default_accent_color(),
             shortcuts: ShortcutSettings::default(),
         }
     }
