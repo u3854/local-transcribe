@@ -140,6 +140,17 @@ class CacheManager:
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
         return meta
 
+    def update_session_source(self, session_id: str, source_type: str) -> dict[str, Any]:
+        """Update and persist the active session source_type (e.g. system <-> both)."""
+        session_dir = self._session_dir(session_id)
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        meta["source_type"] = source_type
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+        return meta
+
     def session_export_filename(
         self,
         session_id: str,

@@ -739,3 +739,30 @@ def test_session_naming_rename_and_export_filenames(tmp_path: Path, monkeypatch)
         assert f'filename="Standup-Sync_notes_{dt_stamp}.zip"' in note_zip.headers["content-disposition"]
         with zipfile.ZipFile(BytesIO(note_zip.content), "r") as zf:
             assert f"Standup-Sync_notes_{dt_stamp}.md" in zf.namelist()
+
+
+def test_cors_and_ws_update_source(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+    app = create_app(settings, engine=DummyWhisperEngine())
+
+    with TestClient(app) as client:
+        cors_resp = client.get(
+            "/api/status",
+            headers={"Origin": "tauri://localhost"},
+        )
+        assert cors_resp.status_code == 200
+        assert cors_resp.headers.get("access-control-allow-origin") == "tauri://localhost"
+
+        with client.websocket_connect("/ws/live") as ws:
+            _wait_ws_type(ws, "state")
+            ws.send_json({"action": "start", "mode": "client", "source": "system"})
+            started = _wait_ws_type(ws, "state", lambda m: m["state"] == "recording")
+            assert started["source_type"] == "system"
+
+            ws.send_json({"action": "update_source", "source": "both"})
+            updated = _wait_ws_type(ws, "state", lambda m: m.get("source_type") == "both")
+            assert updated["session"]["source_type"] == "both"
+
+            ws.send_json({"action": "stop"})
+            _wait_ws_type(ws, "state", lambda m: m["state"] == "idle")

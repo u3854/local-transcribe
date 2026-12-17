@@ -1,3 +1,4 @@
+import AppKit
 import AVFoundation
 import CoreMedia
 import Foundation
@@ -101,10 +102,14 @@ private func parseArgs(_ args: [String]) -> [String: String] {
     return result
 }
 
+@MainActor
 @main
 struct SCAudioCapture {
     static func main() async {
         signal(SIGPIPE, SIG_IGN)
+        _ = CGMainDisplayID()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
         let args = parseArgs(CommandLine.arguments)
         let targetBundleID = (args["bundle-id"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let targetAppName = (args["app-name"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

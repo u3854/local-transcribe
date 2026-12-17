@@ -203,6 +203,7 @@ private func grabTarget(
     targetID: Int,
     maxWidth: Int,
     quality: Double,
+    excludePID: Int,
     outPath: String
 ) async throws {
     let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -234,7 +235,13 @@ private func grabTarget(
             fputs("Selected display (id=\(targetID)) is not available.\n", stderr)
             exit(4)
         }
-        filter = SCContentFilter(display: selectedDisplay, excludingWindows: [])
+        let excludedWindows: [SCWindow]
+        if excludePID > 0 {
+            excludedWindows = content.windows.filter { Int($0.owningApplication?.processID ?? 0) == excludePID }
+        } else {
+            excludedWindows = []
+        }
+        filter = SCContentFilter(display: selectedDisplay, excludingWindows: excludedWindows)
         rawWidth = max(2.0, Double(selectedDisplay.width))
         rawHeight = max(2.0, Double(selectedDisplay.height))
         targetLabel = "Display \(selectedDisplay.displayID)"
@@ -310,11 +317,13 @@ struct SCScreenCaptureCLI {
                 let targetID = Int(flags["target-id"] ?? "0") ?? 0
                 let maxWidth = Int(flags["max-width"] ?? "1280") ?? 1280
                 let quality = Double(flags["quality"] ?? "0.82") ?? 0.82
+                let excludePID = Int(flags["exclude-pid"] ?? "0") ?? 0
                 try await grabTarget(
                     targetType: targetType,
                     targetID: targetID,
                     maxWidth: maxWidth,
                     quality: quality,
+                    excludePID: excludePID,
                     outPath: outPath
                 )
                 return

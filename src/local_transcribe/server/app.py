@@ -18,6 +18,7 @@ from typing import Any, Literal
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -769,6 +770,24 @@ class LiveCoordinator:
             self._broadcast_state()
         return updated
 
+    def update_source(
+        self,
+        source: Literal["mic", "system", "both"],
+        *,
+        session_id: str | None = None,
+        ws: WebSocket | None = None,
+    ) -> None:
+        sess = self._resolve_session(session_id=session_id, ws=ws)
+        if sess is None:
+            return
+        if sess.capture_mode != "client":
+            raise RuntimeError("Dynamic source updates are only supported for client capture sessions.")
+        updated = self.cache.update_session_source(sess.session_id, source)
+        with sess._lock:
+            sess.source_type = source
+            sess.meta["source_type"] = updated["source_type"]
+        self._broadcast_state()
+
     def update_vad(
         self,
         vad_config: dict[str, Any],
@@ -1086,6 +1105,13 @@ def create_app(
         coordinator.stop_all_sessions()
 
     app = FastAPI(title="local-transcribe", version="0.1.0", lifespan=lifespan)
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=r"^(https?://(localhost|127\.0\.0\.1)(:\d+)?|tauri://localhost|https?://tauri\.localhost)$",
+        allow_credentials=False,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
     app.state.settings = cfg
     app.state.cache = cache
     app.state.engine = whisper_engine
@@ -1712,6 +1738,16 @@ def create_app(
                     elif action == "update_config":
                         coordinator.update_vad(
                             data.get("vad") or {},
+                            session_id=data.get("session_id"),
+                            ws=ws,
+                        )
+                    elif action == "update_source":
+                        source = data.get("source")
+                        if source not in ("mic", "system", "both"):
+                            raise ValueError("Invalid audio source")
+                        await asyncio.to_thread(
+                            coordinator.update_source,
+                            source,
                             session_id=data.get("session_id"),
                             ws=ws,
                         )

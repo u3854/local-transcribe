@@ -105,7 +105,7 @@ def ensure_sc_helper(settings: Settings) -> Path:
         settings,
         source_path=_SWIFT_SOURCE,
         bin_name="sc_audio_capture",
-        frameworks=["ScreenCaptureKit", "AVFoundation", "CoreMedia", "Foundation"],
+        frameworks=["AppKit", "ScreenCaptureKit", "AVFoundation", "CoreMedia", "Foundation"],
         label="ScreenCaptureKit audio helper",
     )
 

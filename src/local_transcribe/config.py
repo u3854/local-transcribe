@@ -137,7 +137,7 @@ class Settings:
     ffprobe_bin: str = "ffprobe"
 
     # Phase 2 LLM Pipeline (OpenAI-compatible / llama-server)
-    llm_base_url: str = "http://127.0.0.1:8080/v1"
+    llm_base_url: str = "http://127.0.0.1:9931/v1"
     llm_api_key: str = ""
     llm_model: str = "local-model"
     llm_vision_base_url: str = ""
@@ -342,7 +342,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         ffmpeg_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFMPEG_BIN", "ffmpeg"),
         ffprobe_bin=_env_str(env_map, "LOCAL_TRANSCRIBE_FFPROBE_BIN", "ffprobe"),
         llm_base_url=_env_str(
-            env_map, "LOCAL_TRANSCRIBE_LLM_BASE_URL", "http://127.0.0.1:8080/v1"
+            env_map, "LOCAL_TRANSCRIBE_LLM_BASE_URL", Settings.llm_base_url
         ).rstrip("/"),
         llm_api_key=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_API_KEY", ""),
         llm_model=_env_str(env_map, "LOCAL_TRANSCRIBE_LLM_MODEL", "local-model"),

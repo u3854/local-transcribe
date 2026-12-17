@@ -1,0 +1,186 @@
+import { invoke } from "@tauri-apps/api/core";
+import type {
+  CaptureMode,
+  DesktopRuntimeState,
+  DesktopSettings,
+  InputDeviceInfo,
+  LlmHealthStatus,
+  LlmJobStatus,
+  NoteRecord,
+  ServerStatus,
+  SessionSummary,
+  SrtJob,
+  TranscriptSegment,
+  VisualFrame,
+  VisualTargetsPayload,
+} from "./types";
+
+export const desktopCommands = {
+  getState: () => invoke<DesktopRuntimeState>("get_desktop_state"),
+  setServerUrl: (url: string) => invoke<DesktopRuntimeState>("set_server_url", { url }),
+  setMode: (mode: CaptureMode) => invoke<DesktopRuntimeState>("set_capture_mode", { mode }),
+  setMicArmed: (armed: boolean) => invoke<DesktopRuntimeState>("set_mic_armed", { armed }),
+  toggleMicArmed: () => invoke<DesktopRuntimeState>("toggle_mic_armed"),
+  startSession: (sessionName?: string) =>
+    invoke<DesktopRuntimeState>("start_session", { sessionName: sessionName ?? null }),
+  stopSession: () => invoke<DesktopRuntimeState>("stop_session"),
+  toggleStartStop: () => invoke<DesktopRuntimeState>("toggle_start_stop"),
+  togglePause: () => invoke<DesktopRuntimeState>("toggle_pause"),
+  grabFrame: () => invoke<{ saved: boolean; skipped?: boolean; frame?: VisualFrame }>("grab_frame"),
+  toggleAutoVisual: () => invoke<DesktopRuntimeState>("toggle_auto_visual"),
+  updateSettings: (settings: DesktopSettings) =>
+    invoke<DesktopRuntimeState>("update_settings", { settings }),
+  listLocalDevices: () => invoke<InputDeviceInfo[]>("list_local_devices"),
+  listLocalTargets: () => invoke<VisualTargetsPayload>("list_local_targets"),
+  downloadExport: (url: string, fallbackFilename: string) =>
+    invoke<{ filename: string; path: string }>("download_export", {
+      url,
+      fallbackFilename,
+    }),
+  openCompanionWindow: () => invoke<void>("open_companion_window"),
+  toggleOverlayWindow: () => invoke<void>("toggle_overlay_window"),
+};
+
+async function apiJson<T>(serverUrl: string, path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(`${serverUrl}${path}`, init);
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const data = await res.json();
+      if (data?.detail) msg = String(data.detail);
+    } catch {
+      // ignore non-json error
+    }
+    throw new Error(msg);
+  }
+  return (await res.json()) as T;
+}
+
+export const serverApi = {
+  getStatus: (serverUrl: string) => apiJson<ServerStatus>(serverUrl, "/api/status"),
+  getConfig: (serverUrl: string) => apiJson<{ stt_models?: { id: string; label: string }[] }>(serverUrl, "/api/config"),
+  selectModel: (serverUrl: string, modelId: string) =>
+    apiJson<{ model_id: string; loaded: boolean }>(serverUrl, "/api/model/select", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model_id: modelId }),
+    }),
+  unloadModel: (serverUrl: string) =>
+    apiJson<{ unloaded: boolean }>(serverUrl, "/api/model/unload", { method: "POST" }),
+  listSessions: (serverUrl: string) =>
+    apiJson<{ sessions: SessionSummary[] }>(serverUrl, "/api/sessions"),
+  getSession: (serverUrl: string, sessionId: string) =>
+    apiJson<{
+      meta: SessionSummary;
+      segments: TranscriptSegment[];
+      frames: VisualFrame[];
+    }>(serverUrl, `/api/sessions/${sessionId}`),
+  renameSession: (serverUrl: string, sessionId: string, name: string) =>
+    apiJson<{ meta: SessionSummary }>(serverUrl, `/api/sessions/${sessionId}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ name }),
+    }),
+  deleteFrame: (serverUrl: string, sessionId: string, filename: string) =>
+    apiJson<{ deleted: boolean }>(
+      serverUrl,
+      `/api/sessions/${sessionId}/frames/${encodeURIComponent(filename)}`,
+      { method: "DELETE" }
+    ),
+  dedupeFrames: (serverUrl: string, sessionId: string) =>
+    apiJson<{ removed: number; frames: VisualFrame[] }>(
+      serverUrl,
+      `/api/sessions/${sessionId}/frames/dedupe`,
+      { method: "POST" }
+    ),
+  exportSessionUrl: (serverUrl: string, sessionId: string, fmt: "txt" | "md" | "srt", timestamps: boolean) =>
+    `${serverUrl}/api/sessions/${sessionId}/export?fmt=${fmt}&timestamps=${timestamps ? "true" : "false"}`,
+
+  // Notes & LLM
+  getLlmStatus: (serverUrl: string) =>
+    apiJson<LlmHealthStatus>(serverUrl, "/api/llm/status"),
+  listNotes: (serverUrl: string, sessionId: string) =>
+    apiJson<{ notes: NoteRecord[] }>(serverUrl, `/api/sessions/${sessionId}/notes`),
+  startNotes: (
+    serverUrl: string,
+    sessionId: string,
+    payload: {
+      preset: string;
+      custom_instruction: string;
+      include_visuals: boolean;
+      embed_images: boolean;
+      consolidate: boolean;
+    }
+  ) =>
+    apiJson<LlmJobStatus>(serverUrl, `/api/sessions/${sessionId}/notes`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  getLlmJob: (serverUrl: string, jobId: string) =>
+    apiJson<LlmJobStatus>(serverUrl, `/api/llm/jobs/${jobId}`),
+  cancelLlmJob: (serverUrl: string, jobId: string) =>
+    apiJson<LlmJobStatus>(serverUrl, `/api/llm/jobs/${jobId}/cancel`, {
+      method: "POST",
+    }),
+  exportNoteUrl: (serverUrl: string, sessionId: string, noteId: string, fmt: "auto" | "md" | "html") =>
+    `${serverUrl}/api/sessions/${sessionId}/notes/${noteId}/export?fmt=${fmt}`,
+
+  // SRT
+  listSrtJobs: (serverUrl: string) => apiJson<{ jobs: SrtJob[] }>(serverUrl, "/api/srt/jobs"),
+  getSrtJob: (serverUrl: string, jobId: string) =>
+    apiJson<SrtJob>(serverUrl, `/api/srt/jobs/${jobId}`),
+  uploadSrtFile: (serverUrl: string, file: File, language: string) => {
+    const form = new FormData();
+    form.append("file", file);
+    if (language.trim()) form.append("language", language.trim());
+    return apiJson<{ job_id: string }>(serverUrl, "/api/srt/upload", {
+      method: "POST",
+      body: form,
+    });
+  },
+  localSrtPath: (serverUrl: string, path: string, language: string) =>
+    apiJson<{ job_id: string }>(serverUrl, "/api/srt/local", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ path, language: language.trim() || null }),
+    }),
+  downloadSrtUrl: (serverUrl: string, jobId: string) =>
+    `${serverUrl}/api/srt/jobs/${jobId}/download`,
+  startSrtTranslate: (
+    serverUrl: string,
+    jobId: string,
+    payload: {
+      target_language: string;
+      glossary: string;
+      use_visual_context: boolean;
+      bilingual: boolean;
+    }
+  ) =>
+    apiJson<LlmJobStatus>(serverUrl, `/api/srt/jobs/${jobId}/translate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    }),
+  downloadTranslatedSrtUrl: (serverUrl: string, jobId: string, transId: string) =>
+    `${serverUrl}/api/srt/jobs/${jobId}/translations/${transId}/download`,
+
+  // Cache
+  clearCache: (serverUrl: string, scope: "uploads_and_jobs" | "sessions" | "all") =>
+    apiJson<{ removed_items: number }>(serverUrl, "/api/cache/clear", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ scope }),
+    }),
+};
+
+export function formatClock(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+  }
+  return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}

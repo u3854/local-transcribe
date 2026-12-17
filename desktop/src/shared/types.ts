@@ -1,0 +1,187 @@
+export type CaptureMode = "meeting" | "system";
+export type MicGateBehavior = "toggle" | "hold";
+export type SessionState = "idle" | "recording" | "paused";
+
+export interface ServerProfile {
+  name: string;
+  url: string;
+}
+
+export interface AudioAppTarget {
+  process_id: number;
+  app_name: string;
+  bundle_id: string;
+  is_meeting_app: boolean;
+}
+
+export interface VisualTarget {
+  target_type: "display" | "window" | string;
+  target_id: number;
+  label: string;
+}
+
+export interface ShortcutSettings {
+  start_stop: string;
+  grab_frame: string;
+  mic_gate: string;
+}
+
+export interface DesktopSettings {
+  server_url: string;
+  saved_servers: ServerProfile[];
+  mode: CaptureMode;
+  mic_device_name: string | null;
+  audio_app: AudioAppTarget | null;
+  visual_target: VisualTarget;
+  visual_mode: "change" | "interval" | string;
+  auto_visual: boolean;
+  mic_gate_behavior: MicGateBehavior;
+  mic_vad_enabled: boolean;
+  mic_vad_threshold: number;
+  shortcuts: ShortcutSettings;
+}
+
+export interface DesktopRuntimeState {
+  connected: boolean;
+  server_url: string;
+  session_id: string | null;
+  session_state: SessionState;
+  mode: CaptureMode;
+  mic_armed: boolean;
+  auto_visual: boolean;
+  frame_count: number;
+  elapsed_ms: number;
+  last_error: string | null;
+  settings: DesktopSettings;
+}
+
+export interface LocalMeterPayload {
+  mic_rms: number;
+  sys_rms: number;
+  mic_speech: boolean;
+  mic_armed: boolean;
+}
+
+export interface InputDeviceInfo {
+  name: string;
+  is_default: boolean;
+}
+
+export interface CaptureTargetInfo {
+  target_type: "window" | "display" | string;
+  target_id: number;
+  title: string;
+  app_name: string;
+  bundle_id: string;
+  process_id: number;
+  width: number;
+  height: number;
+  is_meeting_app: boolean;
+  label: string;
+}
+
+export interface VisualTargetsPayload {
+  supported: boolean;
+  targets: CaptureTargetInfo[];
+  apps: AudioAppTarget[];
+  error: string | null;
+}
+
+export interface TranscriptSegment {
+  index: number;
+  start_ms: number;
+  end_ms: number;
+  wall_time: string;
+  source: string;
+  text: string;
+  elapsed_clock?: string;
+  inference_ms?: number;
+}
+
+export interface VisualFrame {
+  index: number;
+  frame_id: string;
+  filename: string;
+  timestamp_ms: number;
+  wall_time: string;
+  capture_mode: string;
+  trigger: string;
+  target_label: string;
+  width: number;
+  height: number;
+  elapsed_clock: string;
+  url: string;
+}
+
+export interface SessionSummary {
+  session_id: string;
+  name?: string;
+  created_at: string;
+  capture_mode: string;
+  source_type: string;
+  segment_count?: number;
+  frame_count?: number;
+  preview?: string;
+}
+
+export interface ModelPreset {
+  id: string;
+  label: string;
+}
+
+export interface ServerStatus {
+  host: string;
+  platform: string;
+  model: {
+    model_id: string;
+    loaded: boolean;
+    busy: boolean;
+    presets?: ModelPreset[];
+  };
+  cache: {
+    cache_dir: string;
+    total_human: string;
+    sessions_count: number;
+    jobs_count: number;
+    uploads_count: number;
+  };
+}
+
+export interface NoteRecord {
+  note_id: string;
+  preset: string;
+  created_at: string;
+  markdown: string;
+  model_id: string;
+  chunk_count: number;
+  referenced_frames?: string[];
+}
+
+export interface LlmHealthStatus {
+  reachable: boolean;
+  base_url?: string;
+  configured_model?: string;
+  available_models?: string[];
+  error?: string | null;
+}
+
+export interface LlmJobStatus {
+  job_id: string;
+  status: "queued" | "running" | "done" | "error" | "cancelled";
+  progress: number;
+  message?: string;
+  result_id?: string | null;
+  error?: string | null;
+  result?: Record<string, unknown> | null;
+}
+
+export interface SrtJob {
+  job_id: string;
+  source_name: string;
+  status: "queued" | "extracting" | "transcribing" | "done" | "error";
+  progress: number;
+  message?: string;
+  srt_text?: string;
+  error?: string | null;
+  created_at?: string;
+}
