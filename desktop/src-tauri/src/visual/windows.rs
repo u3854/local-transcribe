@@ -145,7 +145,7 @@ fn enum_monitors() -> Vec<MonitorRect> {
         BOOL(1)
     }
 
-    let mut monitors = Vec::new();
+    let mut monitors: Vec<MonitorRect> = Vec::new();
     unsafe {
         let _ = EnumDisplayMonitors(
             None,
