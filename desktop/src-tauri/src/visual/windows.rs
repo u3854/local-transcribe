@@ -3,12 +3,12 @@ use std::ffi::c_void;
 use std::mem::size_of;
 use std::path::Path;
 
-use windows::Win32::Foundation::{CloseHandle, BOOL, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows::Win32::Graphics::Gdi::{
     BitBlt, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, EnumDisplayMonitors,
     GetDC, GetMonitorInfoW, ReleaseDC, SelectObject, BI_RGB, BITMAPINFO, BITMAPINFOHEADER,
-    DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, MONITORINFOF_PRIMARY, SRCCOPY,
+    DIB_RGB_COLORS, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppBGRA,
@@ -17,13 +17,13 @@ use windows::Win32::Graphics::Imaging::{
 };
 use windows::Win32::Storage::Xps::{PrintWindow, PRINT_WINDOW_FLAGS};
 use windows::Win32::System::Com::StructuredStorage::{
-    CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2, PROPBAG2_TYPE_DATA,
+    CreateStreamOnHGlobal, IPropertyBag2, PROPBAG2,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
     STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
 };
-use windows::Win32::System::Ole::PROPBAG2_TYPE;
+use windows::Win32::System::Ole::PROPBAG2_TYPE_DATA;
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
@@ -31,10 +31,10 @@ use windows::Win32::System::Threading::{
 use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, PW_RENDERFULLCONTENT,
-    WS_EX_TOOLWINDOW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, GWL_EXSTYLE, MONITORINFOF_PRIMARY,
+    PW_RENDERFULLCONTENT, WS_EX_TOOLWINDOW,
 };
-use windows_core::{Interface, PWSTR};
+use windows_core::{Interface, BOOL, PWSTR};
 
 use super::{CaptureTargetInfo, GrabbedImage, VisualTargetsPayload};
 use crate::config::AudioAppTarget;
