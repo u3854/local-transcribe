@@ -329,6 +329,9 @@ fn toggle_overlay_window(app: AppHandle) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_and_focus_window(app, "main");
+        }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .on_window_event(|window, event| {
             if window.label() == "main" {
@@ -426,7 +429,12 @@ pub fn run() {
                 ..
             } = event
             {
-                if !has_visible_windows {
+                let main_hidden = app_handle
+                    .get_webview_window("main")
+                    .and_then(|w| w.is_visible().ok())
+                    .map(|visible| !visible)
+                    .unwrap_or(!has_visible_windows);
+                if main_hidden {
                     show_and_focus_window(app_handle, "main");
                 }
             }

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Check, Palette, Plus, RefreshCw, Trash2, Wifi, X } from "lucide-react";
 import { desktopCommands, serverApi } from "../../shared/api";
 import { ACCENT_PRESETS, applyAccentColor } from "../../shared/theme";
@@ -71,8 +71,16 @@ export default function SettingsModal({
   const [llmTestOk, setLlmTestOk] = useState<boolean | null>(null);
   const [testingLlm, setTestingLlm] = useState(false);
 
+  const wasOpenRef = useRef(false);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     setDraft(settings);
     setServerTestMsg(null);
     setServerTestOk(null);
@@ -82,13 +90,20 @@ export default function SettingsModal({
     setLlmClearKey(false);
     setLlmTestMsg(null);
     setLlmTestOk(null);
+    setLlmLoaded(false);
     refreshLocalHardware();
+  }, [open, settings]);
+
+  useEffect(() => {
+    if (!open) return;
     if (connected) {
-      loadLlmConfig(settings.server_url);
+      if (!llmLoaded && !llmDirty) {
+        loadLlmConfig(settings.server_url);
+      }
     } else {
       setLlmLoaded(false);
     }
-  }, [open, settings, connected]);
+  }, [open, connected, llmLoaded, llmDirty, settings.server_url]);
 
   async function refreshLocalHardware() {
     desktopCommands.listLocalDevices().then(setDevices).catch(() => {});
@@ -236,11 +251,13 @@ export default function SettingsModal({
       const nextDraft: DesktopSettings = {
         ...draft,
         server_url: normalizedServer,
+        accent_color: draft.accent_color || "mint",
       };
       if (connected && llmLoaded && llmDirty && normalizedServer === settings.server_url) {
         await applyLlmConfig(settings.server_url);
       }
       await onSave(nextDraft);
+      applyAccentColor(nextDraft.accent_color);
       onToast("Settings saved");
       onClose();
     } catch (err) {
