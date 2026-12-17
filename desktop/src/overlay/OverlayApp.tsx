@@ -37,6 +37,7 @@ export default function OverlayApp() {
   const isConnected = state?.connected ?? false;
   const micArmed = state?.mic_armed ?? true;
   const micSpeaking = Boolean(micArmed && meter?.mic_speech && state?.session_state === "recording");
+  const sysActive = Boolean(state?.session_state === "recording" && (meter?.sys_rms ?? 0) > 0.003);
   const frameCount = state?.frame_count ?? 0;
 
   async function handleStartStop() {
@@ -112,7 +113,9 @@ export default function OverlayApp() {
           className={[
             "relative h-7 w-7 rounded-full flex items-center justify-center transition-all cursor-pointer disabled:opacity-35 disabled:cursor-not-allowed border",
             isActive
-              ? "bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 border-rose-500/40"
+              ? sysActive
+                ? "bg-rose-500/25 hover:bg-rose-500/35 text-rose-200 border-sky-400/70 shadow-[0_0_10px_rgba(56,189,248,0.45)]"
+                : "bg-rose-500/20 hover:bg-rose-500/35 text-rose-300 border-rose-500/40"
               : isConnected
                 ? "bg-emerald-500/20 hover:bg-emerald-500/35 text-emerald-300 border-emerald-500/40"
                 : "bg-white/[0.04] text-zinc-500 border-white/10",

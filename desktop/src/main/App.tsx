@@ -52,8 +52,12 @@ export default function App() {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [lightboxFrame, setLightboxFrame] = useState<VisualFrame | null>(null);
   const [toast, setToast] = useState<string | null>(null);
+  const [sysPeakPct, setSysPeakPct] = useState(0);
+  const [micPeakPct, setMicPeakPct] = useState(0);
 
   const transcriptEndRef = useRef<HTMLDivElement | null>(null);
+  const sysPeakTimerRef = useRef<number | null>(null);
+  const micPeakTimerRef = useRef<number | null>(null);
 
   function showToast(msg: string) {
     setToast(msg);
@@ -109,6 +113,11 @@ export default function App() {
         if (ev.payload.connected && (!prev || !prev.connected || prev.session_id !== ev.payload.session_id)) {
           refreshServerMeta(ev.payload.server_url);
         }
+        if (ev.payload.session_state === "idle") {
+          setMeter(null);
+          setSysPeakPct(0);
+          setMicPeakPct(0);
+        }
         if (ev.payload.session_state === "recording" && prev?.session_state === "idle") {
           setViewingSessionId("__live__");
           setLastLiveSessionId(ev.payload.session_id ?? null);
@@ -119,8 +128,31 @@ export default function App() {
       });
     });
 
+    const toMeterPct = (rms: number) =>
+      rms <= 0.0005 ? 0 : Math.min(100, Math.round(Math.pow(Math.min(1, rms / 0.14), 0.65) * 100));
+
     const unlistenMeter = listen<LocalMeterPayload>("desktop:meter", (ev) => {
       setMeter(ev.payload);
+      const sPct = toMeterPct(ev.payload.sys_rms);
+      const mPct = ev.payload.mic_armed ? toMeterPct(ev.payload.mic_rms) : 0;
+
+      setSysPeakPct((prev) => {
+        if (sPct >= prev) {
+          if (sysPeakTimerRef.current) window.clearTimeout(sysPeakTimerRef.current);
+          sysPeakTimerRef.current = window.setTimeout(() => setSysPeakPct(0), 900);
+          return sPct;
+        }
+        return prev;
+      });
+
+      setMicPeakPct((prev) => {
+        if (mPct >= prev) {
+          if (micPeakTimerRef.current) window.clearTimeout(micPeakTimerRef.current);
+          micPeakTimerRef.current = window.setTimeout(() => setMicPeakPct(0), 900);
+          return mPct;
+        }
+        return prev;
+      });
     });
 
     const unlistenSeg = listen<{ session_id: string; segment: TranscriptSegment }>(
@@ -199,7 +231,11 @@ export default function App() {
 
   const isActive = state.session_state !== "idle";
   const isPaused = state.session_state === "paused";
-  const micLevelPct = Math.min(100, Math.round((meter?.mic_rms ?? 0) * 900));
+  const toPct = (rms: number) =>
+    rms <= 0.0005 ? 0 : Math.min(100, Math.round(Math.pow(Math.min(1, rms / 0.14), 0.65) * 100));
+  const micLevelPct = isActive && state.mic_armed ? toPct(meter?.mic_rms ?? 0) : 0;
+  const sysLevelPct = isActive ? toPct(meter?.sys_rms ?? 0) : 0;
+  const sysActive = isActive && (meter?.sys_rms ?? 0) > 0.003;
 
   async function handleStartStop() {
     try {
@@ -554,28 +590,72 @@ export default function App() {
                   </button>
                 )}
 
-                {/* Mic Gate Pill */}
+                {/* Mic Gate Pill + Peak Meter */}
                 <button
                   type="button"
                   onClick={() => desktopCommands.toggleMicArmed()}
-                  className={[
-                    "h-8 px-3 rounded-xl border text-xs font-medium flex items-center gap-2 transition-all cursor-pointer",
+                  title={
                     state.mic_armed
-                      ? "bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25"
+                      ? `Mic On${meter?.mic_speech ? " (Speech detected)" : ""}`
+                      : "Mic Off (click to unmute)"
+                  }
+                  className={[
+                    "h-8 px-2.5 rounded-xl border text-xs font-medium flex items-center gap-2 transition-all cursor-pointer",
+                    state.mic_armed
+                      ? meter?.mic_speech && isActive
+                        ? "bg-emerald-500/25 border-emerald-400/60 text-emerald-100"
+                        : "bg-emerald-500/15 border-emerald-500/35 text-emerald-200 hover:bg-emerald-500/25"
                       : "bg-white/[0.04] border-white/[0.08] text-zinc-400 hover:text-zinc-200",
                   ].join(" ")}
                 >
                   {state.mic_armed ? <Mic className="w-3.5 h-3.5" /> : <MicOff className="w-3.5 h-3.5" />}
-                  <span>{state.mic_armed ? "Mic On" : "Mic Off"}</span>
-                  {state.mic_armed && isActive && (
-                    <span className="w-8 h-1.5 rounded-full bg-black/40 overflow-hidden">
+                  <span>{state.mic_armed ? "Mic" : "Muted"}</span>
+                  {state.mic_armed && (
+                    <span className="relative w-12 h-2 rounded-full bg-black/45 border border-white/[0.08] overflow-hidden">
                       <span
-                        className="block h-full bg-emerald-400 transition-all duration-75"
+                        className="block h-full bg-gradient-to-r from-sky-400 to-emerald-400 transition-[width] duration-75"
                         style={{ width: `${micLevelPct}%` }}
                       />
+                      {micPeakPct > 2 && (
+                        <span
+                          className="absolute top-0 bottom-0 w-0.5 bg-white/80 transition-[left] duration-150"
+                          style={{ left: `calc(${micPeakPct}% - 1px)` }}
+                        />
+                      )}
                     </span>
                   )}
                 </button>
+
+                {/* System Audio Peak Meter */}
+                <div
+                  title={`System audio: ${state.settings.audio_app?.app_name ?? "All System Audio"}`}
+                  className={[
+                    "h-8 px-2.5 rounded-xl border text-xs flex items-center gap-2 transition-colors",
+                    sysActive
+                      ? "bg-sky-500/10 border-sky-400/35 text-sky-200"
+                      : "bg-white/[0.03] border-white/[0.07] text-zinc-400",
+                  ].join(" ")}
+                >
+                  <span
+                    className={[
+                      "w-1.5 h-1.5 rounded-full transition-colors",
+                      sysActive ? "bg-sky-400" : "bg-zinc-600",
+                    ].join(" ")}
+                  />
+                  <span className="text-[11px] font-medium">Sys</span>
+                  <span className="relative w-14 h-2 rounded-full bg-black/45 border border-white/[0.08] overflow-hidden">
+                    <span
+                      className="block h-full bg-gradient-to-r from-indigo-400 via-sky-400 to-emerald-400 transition-[width] duration-75"
+                      style={{ width: `${sysLevelPct}%` }}
+                    />
+                    {sysPeakPct > 2 && (
+                      <span
+                        className="absolute top-0 bottom-0 w-0.5 bg-white/80 transition-[left] duration-150"
+                        style={{ left: `calc(${sysPeakPct}% - 1px)` }}
+                      />
+                    )}
+                  </span>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center gap-1.5 min-w-0">
