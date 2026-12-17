@@ -1,6 +1,6 @@
 [project]
 name = "local-transcribe"
-version = "0.1.0"
+version = "0.2.0"
 description = "Lightweight local live audio transcriber and video-to-SRT server powered by MLX Whisper"
 readme = "README.md"
 authors = [

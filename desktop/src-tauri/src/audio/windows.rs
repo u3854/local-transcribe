@@ -23,7 +23,7 @@ use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{
-    CoInitializeEx, CoUninitialize, IAgileObject, IAgileObject_Impl, BLOB, COINIT_MULTITHREADED,
+    CoInitializeEx, CoTaskMemAlloc, CoUninitialize, BLOB, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -33,7 +33,7 @@ use windows::Win32::System::Threading::{
     PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::Variant::VT_BLOB;
-use windows_core::{implement, ComObject, Interface, Ref, Result as WinResult, HRESULT, PWSTR};
+use windows_core::{implement, Interface, Ref, Result as WinResult, HRESULT, PWSTR};
 
 use super::mic::{spawn_cpal_capture_thread, spawn_mic_thread, TARGET_SAMPLE_RATE};
 use super::mixer::spawn_mixer_thread;
@@ -99,35 +99,19 @@ impl AudioCaptureHandle for WindowsCaptureHandle {
     }
 }
 
-#[implement(IActivateAudioInterfaceCompletionHandler, IAgileObject)]
+#[implement(IActivateAudioInterfaceCompletionHandler)]
 struct ActivationHandler {
     event: Arc<EventHandle>,
-    result: Arc<Mutex<Option<WinResult<IAudioClient>>>>,
 }
-
-impl IAgileObject_Impl for ActivationHandler_Impl {}
 
 impl IActivateAudioInterfaceCompletionHandler_Impl for ActivationHandler_Impl {
     #[allow(non_snake_case)]
     fn ActivateCompleted(
         &self,
-        activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
+        _activateoperation: Ref<'_, IActivateAudioInterfaceAsyncOperation>,
     ) -> WinResult<()> {
+        diag::log("[audio::windows] ActivateCompleted callback fired");
         unsafe {
-            let res = (|| -> WinResult<IAudioClient> {
-                let op = activateoperation
-                    .as_ref()
-                    .ok_or_else(|| windows_core::Error::from(HRESULT(-1)))?;
-                let mut hr = HRESULT(0);
-                let mut iface = None;
-                op.GetActivateResult(&mut hr, &mut iface)?;
-                hr.ok()?;
-                let unknown = iface.ok_or_else(|| windows_core::Error::from(HRESULT(-1)))?;
-                unknown.cast::<IAudioClient>()
-            })();
-            if let Ok(mut guard) = self.result.lock() {
-                *guard = Some(res);
-            }
             let _ = SetEvent(self.event.0);
         }
         Ok(())
@@ -209,22 +193,28 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
             .map_err(|e| format!("CreateEventW failed: {e}"))?;
         let event = Arc::new(EventHandle(raw_event));
 
-        let shared_result: Arc<Mutex<Option<WinResult<IAudioClient>>>> = Arc::new(Mutex::new(None));
-        let handler_obj = ComObject::new(ActivationHandler {
+        let handler: IActivateAudioInterfaceCompletionHandler = ActivationHandler {
             event: Arc::clone(&event),
-            result: Arc::clone(&shared_result),
-        });
-        let handler: IActivateAudioInterfaceCompletionHandler = handler_obj.to_interface();
+        }
+        .into();
 
-        let mut params = AUDIOCLIENT_ACTIVATION_PARAMS {
-            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
-            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
-                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
-                    TargetProcessId: pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+        let blob_size = size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+        let params_ptr = CoTaskMemAlloc(blob_size).cast::<AUDIOCLIENT_ACTIVATION_PARAMS>();
+        if params_ptr.is_null() {
+            return Err("CoTaskMemAlloc failed for AUDIOCLIENT_ACTIVATION_PARAMS.".to_string());
+        }
+        std::ptr::write(
+            params_ptr,
+            AUDIOCLIENT_ACTIVATION_PARAMS {
+                ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+                Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                    ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                        TargetProcessId: pid,
+                        ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
+                    },
                 },
             },
-        };
+        );
 
         let prop = PROPVARIANT {
             Anonymous: PROPVARIANT_0 {
@@ -235,15 +225,16 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
                     wReserved3: 0,
                     Anonymous: PROPVARIANT_0_0_0 {
                         blob: BLOB {
-                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
-                            pBlobData: (&mut params as *mut AUDIOCLIENT_ACTIVATION_PARAMS).cast(),
+                            cbSize: blob_size as u32,
+                            pBlobData: params_ptr.cast(),
                         },
                     },
                 }),
             },
         };
 
-        let _op = ActivateAudioInterfaceAsync(
+        diag::log("[audio::windows] calling ActivateAudioInterfaceAsync");
+        let op = ActivateAudioInterfaceAsync(
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
             &IAudioClient::IID,
             Some(&prop),
@@ -253,17 +244,25 @@ fn activate_process_loopback_client(pid: u32) -> Result<IAudioClient, String> {
             format!("Process loopback unavailable (requires Windows 10 21H2+ / Windows 11): {e}")
         })?;
 
+        diag::log("[audio::windows] waiting for ActivateAudioInterfaceAsync completion");
         let wait_res = WaitForSingleObject(event.0, 4000);
         if wait_res != WAIT_OBJECT_0 {
             return Err("Timed out activating WASAPI process loopback.".to_string());
         }
 
-        let taken = shared_result
-            .lock()
-            .ok()
-            .and_then(|mut g| g.take())
-            .ok_or_else(|| "Process loopback activation returned no result.".to_string())?;
-        taken.map_err(|e| format!("Process loopback activation failed: {e}"))
+        diag::log("[audio::windows] calling GetActivateResult");
+        let mut hr = HRESULT(0);
+        let mut iface = None;
+        op.GetActivateResult(&mut hr, &mut iface)
+            .map_err(|e| format!("GetActivateResult failed: {e}"))?;
+        hr.ok()
+            .map_err(|e| format!("Process loopback activation failed: {e}"))?;
+        let unknown = iface.ok_or_else(|| "Process loopback returned null interface.".to_string())?;
+        let client: IAudioClient = unknown
+            .cast()
+            .map_err(|e| format!("Cast to IAudioClient failed: {e}"))?;
+        diag::log("[audio::windows] IAudioClient activated");
+        Ok(client)
     }
 }
 
@@ -318,6 +317,7 @@ fn spawn_process_loopback_thread(
         let pcm16_fmt = make_wave_format(false, IN_RATE, CHANNELS);
 
         let mut use_float = true;
+        diag::log("[audio::windows] calling client.Initialize (float)");
         let init_res = unsafe {
             client.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
@@ -351,6 +351,7 @@ fn spawn_process_loopback_thread(
             }
         }
 
+        diag::log("[audio::windows] calling client.GetService<IAudioCaptureClient>");
         let capture: IAudioCaptureClient = match unsafe { client.GetService() } {
             Ok(c) => c,
             Err(e) => {
@@ -359,6 +360,7 @@ fn spawn_process_loopback_thread(
             }
         };
 
+        diag::log("[audio::windows] calling client.Start");
         if let Err(e) = unsafe { client.Start() } {
             let _ = init_tx.send(Err(format!("IAudioClient::Start failed: {e}")));
             return;

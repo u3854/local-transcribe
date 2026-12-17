@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from local_transcribe import __version__
 from local_transcribe.audio.server_capture import compile_swift_helper
 from local_transcribe.config import Settings
 
@@ -57,8 +58,8 @@ def ensure_server_app_bundle(settings: Settings) -> Path:
         "CFBundleDisplayName": "Local Transcribe Server",
         "CFBundleExecutable": EXECUTABLE_NAME,
         "CFBundlePackageType": "APPL",
-        "CFBundleVersion": "0.1.0",
-        "CFBundleShortVersionString": "0.1.0",
+        "CFBundleVersion": __version__,
+        "CFBundleShortVersionString": __version__,
         "LSUIElement": True,
         "NSMicrophoneUsageDescription": (
             "local-transcribe captures microphone audio when Server Mac mode is enabled."

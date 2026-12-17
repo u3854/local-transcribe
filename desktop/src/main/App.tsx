@@ -711,6 +711,8 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         settings={state.settings}
+        appVersion={state.app_version}
+        logPath={state.log_path ?? null}
         serverStatus={serverStatus}
         connected={state.connected}
         sessionActive={state.session_state !== "idle"}

@@ -13,6 +13,8 @@ import type {
 interface SettingsModalProps {
   open: boolean;
   settings: DesktopSettings;
+  appVersion?: string;
+  logPath?: string | null;
   serverStatus: ServerStatus | null;
   connected: boolean;
   sessionActive: boolean;
@@ -33,6 +35,8 @@ function normalizeClientUrl(raw: string): string {
 export default function SettingsModal({
   open,
   settings,
+  appVersion,
+  logPath,
   serverStatus,
   connected,
   sessionActive,
@@ -836,22 +840,28 @@ export default function SettingsModal({
           )}
         </div>
 
-        <div className="h-14 px-5 border-t border-white/[0.08] flex items-center justify-end gap-2">
-          <button
-            type="button"
-            onClick={handleClose}
-            className="h-8 px-3 rounded-lg text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
-          >
-            Cancel
-          </button>
-          <button
-            type="button"
-            disabled={saving}
-            onClick={handleSave}
-            className="h-8 px-4 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-medium disabled:opacity-40 cursor-pointer"
-          >
-            {saving ? "Saving..." : "Save Settings"}
-          </button>
+        <div className="h-14 px-5 border-t border-white/[0.08] flex items-center justify-between gap-2">
+          <div className="min-w-0 text-[11px] text-zinc-500 truncate" title={logPath || undefined}>
+            <span>v{appVersion || "0.2.0"}</span>
+            {logPath ? <span className="ml-2 font-mono text-zinc-600">{logPath}</span> : null}
+          </div>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={handleClose}
+              className="h-8 px-3 rounded-lg text-xs text-zinc-400 hover:text-zinc-200 cursor-pointer"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleSave}
+              className="h-8 px-4 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-medium disabled:opacity-40 cursor-pointer"
+            >
+              {saving ? "Saving..." : "Save Settings"}
+            </button>
+          </div>
         </div>
       </div>
     </div>

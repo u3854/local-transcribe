@@ -20,6 +20,8 @@ use crate::visual;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DesktopRuntimeState {
+    pub app_version: String,
+    pub log_path: Option<String>,
     pub platform: String,
     pub connected: bool,
     pub server_url: String,
@@ -73,6 +75,8 @@ impl InnerState {
 
     fn snapshot(&self) -> DesktopRuntimeState {
         DesktopRuntimeState {
+            app_version: env!("CARGO_PKG_VERSION").to_string(),
+            log_path: crate::diag::log_path_string(),
             platform: std::env::consts::OS.to_string(),
             connected: self.connected,
             server_url: self.settings.server_url.clone(),

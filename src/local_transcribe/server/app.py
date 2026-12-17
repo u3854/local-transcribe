@@ -24,6 +24,7 @@ from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
+from local_transcribe import __version__
 from local_transcribe.audio.chunker import AudioChunk, SilenceChunker
 from local_transcribe.audio.server_capture import (
     ServerAudioCapture,
@@ -1125,7 +1126,7 @@ def create_app(
         yield
         coordinator.stop_all_sessions()
 
-    app = FastAPI(title="local-transcribe", version="0.1.0", lifespan=lifespan)
+    app = FastAPI(title="local-transcribe", version=__version__, lifespan=lifespan)
     app.add_middleware(
         CORSMiddleware,
         allow_origin_regex=(

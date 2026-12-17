@@ -8,20 +8,46 @@ use tauri::{AppHandle, Manager};
 static LOG_PATH: OnceLock<PathBuf> = OnceLock::new();
 static LOG_LOCK: Mutex<()> = Mutex::new(());
 
+fn can_open_for_append(path: &PathBuf) -> bool {
+    if let Some(parent) = path.parent() {
+        let _ = create_dir_all(parent);
+    }
+    OpenOptions::new().create(true).append(true).open(path).is_ok()
+}
+
 pub fn init(app: &AppHandle) {
-    let dir = app
-        .path()
-        .app_log_dir()
-        .or_else(|_| app.path().app_local_data_dir())
-        .unwrap_or_else(|_| std::env::temp_dir().join("local-transcribe"));
-    let _ = create_dir_all(&dir);
-    let path = dir.join("desktop.log");
-    let _ = LOG_PATH.set(path.clone());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    // On Windows per-user installs (%LOCALAPPDATA%\Local Transcribe\), keep desktop.log
+    // directly inside the install folder alongside local-transcribe-desktop.exe.
+    #[cfg(target_os = "windows")]
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("desktop.log"));
+        }
+    }
+
+    if let Ok(dir) = app.path().app_log_dir() {
+        candidates.push(dir.join("desktop.log"));
+    }
+    if let Ok(dir) = app.path().app_local_data_dir() {
+        candidates.push(dir.join("desktop.log"));
+    }
+    candidates.push(std::env::temp_dir().join("local-transcribe").join("desktop.log"));
+
+    let chosen = candidates
+        .into_iter()
+        .find(|p| can_open_for_append(p))
+        .unwrap_or_else(|| std::env::temp_dir().join("desktop.log"));
+
+    let _ = LOG_PATH.set(chosen.clone());
 
     log(&format!(
-        "=== Local Transcribe started (os={}, arch={}) ===",
+        "=== Local Transcribe v{} started (os={}, arch={}, log={}) ===",
+        env!("CARGO_PKG_VERSION"),
         std::env::consts::OS,
-        std::env::consts::ARCH
+        std::env::consts::ARCH,
+        chosen.display()
     ));
 
     let prev_hook = std::panic::take_hook();
@@ -32,6 +58,10 @@ pub fn init(app: &AppHandle) {
 
     #[cfg(target_os = "windows")]
     install_windows_exception_logger();
+}
+
+pub fn log_path_string() -> Option<String> {
+    LOG_PATH.get().map(|p| p.to_string_lossy().to_string())
 }
 
 pub fn log(msg: &str) {

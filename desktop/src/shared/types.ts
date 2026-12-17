@@ -43,6 +43,8 @@ export interface DesktopSettings {
 }
 
 export interface DesktopRuntimeState {
+  app_version?: string;
+  log_path?: string | null;
   platform?: string;
   connected: boolean;
   server_url: string;
