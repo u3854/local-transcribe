@@ -4,21 +4,90 @@ mod config;
 mod diag;
 mod macos_window;
 mod visual;
-#[cfg(target_os = "windows")]
 mod windows_window;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex as StdMutex;
 use serde::Serialize;
 use serde_json::Value;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Emitter, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, Position, State};
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use audio::InputDeviceInfo;
 use client::server::{BackendManager, DesktopRuntimeState};
-use config::{CaptureMode, DesktopSettings, MicGateBehavior};
+use config::{CaptureMode, DesktopSettings, MicGateBehavior, MonitorBounds, WindowPosition};
 use visual::VisualTargetsPayload;
+
+#[derive(Default)]
+struct OverlayPositionTracker {
+    restore_ready: AtomicBool,
+    pending: StdMutex<Option<WindowPosition>>,
+    seq: AtomicU64,
+}
+
+fn collect_monitor_bounds(app: &AppHandle, overlay: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
+    let mut monitors = Vec::new();
+    if let Ok(list) = app.available_monitors() {
+        for m in list {
+            let p = m.position();
+            let s = m.size();
+            monitors.push(MonitorBounds {
+                x: p.x,
+                y: p.y,
+                width: s.width as i32,
+                height: s.height as i32,
+            });
+        }
+    }
+    if monitors.is_empty() {
+        if let Ok(Some(m)) = overlay.current_monitor().or_else(|_| app.primary_monitor()) {
+            let p = m.position();
+            let s = m.size();
+            monitors.push(MonitorBounds {
+                x: p.x,
+                y: p.y,
+                width: s.width as i32,
+                height: s.height as i32,
+            });
+        }
+    }
+    monitors
+}
+
+fn restore_overlay_position(
+    app: &AppHandle,
+    overlay: &tauri::WebviewWindow,
+    saved: Option<WindowPosition>,
+) {
+    let Some(saved_pos) = saved else {
+        return;
+    };
+    let monitors = collect_monitor_bounds(app, overlay);
+    let size = overlay.outer_size().ok();
+    let win_w = size.map(|s| s.width as i32).unwrap_or(176);
+    let win_h = size.map(|s| s.height as i32).unwrap_or(46);
+    if let Some(target) = config::clamp_overlay_position(saved_pos, win_w, win_h, &monitors) {
+        let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
+            target.x, target.y,
+        )));
+    }
+}
+
+fn flush_pending_overlay_position(app: &AppHandle) {
+    let Some(tracker) = app.try_state::<OverlayPositionTracker>() else {
+        return;
+    };
+    let Some(pos) = tracker.pending.lock().ok().and_then(|mut p| p.take()) else {
+        return;
+    };
+    if let Some(mgr) = app.try_state::<BackendManager>() {
+        let mgr = mgr.inner().clone();
+        let _ = tauri::async_runtime::block_on(mgr.set_overlay_position(pos));
+    }
+}
 
 fn toggle_window_visibility(app: &AppHandle, label: &str) {
     if let Some(win) = app.get_webview_window(label) {
@@ -27,6 +96,9 @@ fn toggle_window_visibility(app: &AppHandle, label: &str) {
         } else {
             let _ = win.show();
             let _ = win.set_focus();
+            if label == "overlay" {
+                windows_window::ensure_overlay_topmost(&win);
+            }
         }
     }
 }
@@ -336,13 +408,51 @@ pub fn run() {
             show_and_focus_window(app, "main");
         }))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .on_window_event(|window, event| {
-            if window.label() == "main" {
+        .on_window_event(|window, event| match window.label() {
+            "main" => {
                 if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                     api.prevent_close();
                     let _ = window.hide();
                 }
             }
+            "overlay" => match event {
+                tauri::WindowEvent::Moved(pos) => {
+                    let app = window.app_handle();
+                    if let Some(tracker) = app.try_state::<OverlayPositionTracker>() {
+                        if tracker.restore_ready.load(Ordering::SeqCst)
+                            && !window.is_minimized().unwrap_or(false)
+                            && config::is_valid_window_position(pos.x, pos.y)
+                        {
+                            let next = WindowPosition { x: pos.x, y: pos.y };
+                            if let Ok(mut pending) = tracker.pending.lock() {
+                                *pending = Some(next);
+                            }
+                            let seq = tracker.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                            let app_cloned = app.clone();
+                            tauri::async_runtime::spawn(async move {
+                                tokio::time::sleep(std::time::Duration::from_millis(350)).await;
+                                let Some(tracker) = app_cloned.try_state::<OverlayPositionTracker>() else {
+                                    return;
+                                };
+                                if tracker.seq.load(Ordering::SeqCst) != seq {
+                                    return;
+                                }
+                                let pending = tracker.pending.lock().ok().and_then(|mut p| p.take());
+                                if let (Some(pos), Some(mgr)) = (pending, app_cloned.try_state::<BackendManager>()) {
+                                    let _ = mgr.set_overlay_position(pos).await;
+                                }
+                            });
+                        }
+                    }
+                }
+                tauri::WindowEvent::Focused(false) => {
+                    if let Some(overlay) = window.app_handle().get_webview_window("overlay") {
+                        windows_window::ensure_overlay_topmost(&overlay);
+                    }
+                }
+                _ => {}
+            },
+            _ => {}
         })
         .setup(|app| {
             let handle = app.handle().clone();
@@ -351,12 +461,17 @@ pub fn run() {
             manager.start_background_tasks();
             let initial_settings = config::load_settings(&handle);
             app.manage(manager);
+            app.manage(OverlayPositionTracker::default());
 
             if let Some(overlay) = app.get_webview_window("overlay") {
+                restore_overlay_position(&handle, &overlay, initial_settings.overlay_position);
                 #[cfg(target_os = "macos")]
                 macos_window::configure_overlay_window(&overlay);
                 #[cfg(target_os = "windows")]
                 windows_window::configure_overlay_window(&overlay);
+            }
+            if let Some(tracker) = handle.try_state::<OverlayPositionTracker>() {
+                tracker.restore_ready.store(true, Ordering::SeqCst);
             }
 
             if let Err(err) = register_shortcuts_from_settings(&handle, &initial_settings) {
@@ -382,6 +497,7 @@ pub fn run() {
                         });
                     }
                     "quit" => {
+                        flush_pending_overlay_position(app_handle);
                         app_handle.exit(0);
                     }
                     _ => {}
@@ -426,23 +542,26 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building local-transcribe desktop app")
         .run(|app_handle, event| {
-            #[cfg(target_os = "macos")]
-            if let tauri::RunEvent::Reopen {
-                has_visible_windows,
-                ..
-            } = event
-            {
-                let main_hidden = app_handle
-                    .get_webview_window("main")
-                    .and_then(|w| w.is_visible().ok())
-                    .map(|visible| !visible)
-                    .unwrap_or(!has_visible_windows);
-                if main_hidden {
-                    show_and_focus_window(app_handle, "main");
+            match event {
+                tauri::RunEvent::ExitRequested { .. } | tauri::RunEvent::Exit => {
+                    flush_pending_overlay_position(app_handle);
                 }
+                #[cfg(target_os = "macos")]
+                tauri::RunEvent::Reopen {
+                    has_visible_windows,
+                    ..
+                } => {
+                    let main_hidden = app_handle
+                        .get_webview_window("main")
+                        .and_then(|w| w.is_visible().ok())
+                        .map(|visible| !visible)
+                        .unwrap_or(!has_visible_windows);
+                    if main_hidden {
+                        show_and_focus_window(app_handle, "main");
+                    }
+                }
+                _ => {}
             }
-            #[cfg(not(target_os = "macos"))]
-            let _ = (app_handle, event);
         });
 }
 

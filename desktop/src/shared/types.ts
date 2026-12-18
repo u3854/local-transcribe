@@ -40,6 +40,7 @@ export interface DesktopSettings {
   mic_vad_enabled: boolean;
   mic_vad_threshold: number;
   accent_color?: string;
+  overlay_position?: { x: number; y: number } | null;
   shortcuts: ShortcutSettings;
 }
 

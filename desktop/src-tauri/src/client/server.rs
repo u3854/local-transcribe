@@ -33,7 +33,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMsg};
 use crate::audio::{self, AudioCaptureHandle};
 use crate::config::{
     is_valid_client_id, load_settings, normalize_server_url, save_settings, CaptureMode,
-    DesktopSettings, MicGateBehavior,
+    DesktopSettings, MicGateBehavior, WindowPosition,
 };
 use crate::visual;
 
@@ -928,6 +928,8 @@ impl BackendManager {
                 handle.update_vad(cleaned.mic_vad_enabled, cleaned.mic_vad_threshold);
             }
             g.auto_visual = cleaned.auto_visual;
+            // Preserve overlay_position managed by window move events so UI saves never clobber it.
+            cleaned.overlay_position = g.settings.overlay_position;
             g.settings = cleaned.clone();
             self.host.save_settings(&g.settings)?;
             changed
@@ -938,6 +940,15 @@ impl BackendManager {
         }
         self.emit_state().await;
         Ok(self.snapshot().await)
+    }
+
+    pub async fn set_overlay_position(&self, pos: WindowPosition) -> Result<(), String> {
+        let mut g = self.inner.lock().await;
+        if g.settings.overlay_position == Some(pos) {
+            return Ok(());
+        }
+        g.settings.overlay_position = Some(pos);
+        self.host.save_settings(&g.settings)
     }
 
     pub async fn mic_gate_behavior(&self) -> MicGateBehavior {
@@ -966,6 +977,7 @@ mod tests {
     struct FakeHost {
         events: StdMutex<Vec<(String, Value)>>,
         servers: StdMutex<HashMap<String, MockServerCounts>>,
+        saved_settings: StdMutex<Vec<DesktopSettings>>,
     }
 
     impl FakeHost {
@@ -973,6 +985,7 @@ mod tests {
             Arc::new(Self {
                 events: StdMutex::new(Vec::new()),
                 servers: StdMutex::new(HashMap::new()),
+                saved_settings: StdMutex::new(Vec::new()),
             })
         }
 
@@ -998,7 +1011,8 @@ mod tests {
             self.events.lock().unwrap().push((event.to_string(), payload));
         }
 
-        fn save_settings(&self, _cfg: &DesktopSettings) -> Result<(), String> {
+        fn save_settings(&self, cfg: &DesktopSettings) -> Result<(), String> {
+            self.saved_settings.lock().unwrap().push(cfg.clone());
             Ok(())
         }
 
@@ -1231,5 +1245,30 @@ mod tests {
         if let Some(t) = ws_task {
             t.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn set_overlay_position_persists_and_update_settings_preserves_it() {
+        let host = FakeHost::new();
+        let mgr = BackendManager::with_host(DesktopSettings::default(), host.clone());
+
+        let pos = WindowPosition { x: 18, y: 1034 };
+        mgr.set_overlay_position(pos).await.unwrap();
+        // Repeating the same position is a no-op (avoids redundant disk writes).
+        mgr.set_overlay_position(pos).await.unwrap();
+        assert_eq!(host.saved_settings.lock().unwrap().len(), 1);
+        assert_eq!(mgr.snapshot().await.settings.overlay_position, Some(pos));
+
+        // Saving SettingsModal with overlay_position = None must not erase the remembered bar position.
+        let mut edited = mgr.snapshot().await.settings;
+        edited.overlay_position = None;
+        edited.accent_color = "ocean".to_string();
+        let updated = mgr.update_settings(edited).await.unwrap();
+        assert_eq!(updated.settings.overlay_position, Some(pos));
+        assert_eq!(updated.settings.accent_color, "ocean");
+        assert_eq!(
+            host.saved_settings.lock().unwrap().last().unwrap().overlay_position,
+            Some(pos)
+        );
     }
 }
