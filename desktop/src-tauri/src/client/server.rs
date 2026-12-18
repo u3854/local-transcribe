@@ -1,15 +1,34 @@
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{Sink, SinkExt, Stream, StreamExt};
 use reqwest::multipart;
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::async_runtime::JoinHandle;
+#[cfg(not(test))]
+type BgHandle = tauri::async_runtime::JoinHandle<()>;
+#[cfg(test)]
+type BgHandle = tokio::task::JoinHandle<()>;
+
+fn spawn_bg<F>(fut: F) -> BgHandle
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    #[cfg(not(test))]
+    {
+        tauri::async_runtime::spawn(fut)
+    }
+    #[cfg(test)]
+    {
+        tokio::spawn(fut)
+    }
+}
 use tauri::{AppHandle, Emitter};
 use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::connect_async;
-use tokio_tungstenite::tungstenite::Message as WsMsg;
+use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMsg};
 
 use crate::audio::{self, AudioCaptureHandle};
 use crate::config::{
@@ -51,8 +70,9 @@ struct InnerState {
     settings: DesktopSettings,
     ws_tx: Option<mpsc::Sender<WsMsg>>,
     ws_generation: u64,
+    ws_task: Option<BgHandle>,
     audio_handle: Option<Box<dyn AudioCaptureHandle>>,
-    visual_task: Option<JoinHandle<()>>,
+    visual_task: Option<BgHandle>,
 }
 
 impl InnerState {
@@ -93,9 +113,39 @@ impl InnerState {
     }
 }
 
+type WsSink = Pin<Box<dyn Sink<WsMsg, Error = WsError> + Send>>;
+type WsSource = Pin<Box<dyn Stream<Item = Result<WsMsg, WsError>> + Send>>;
+type WsConnectFut = Pin<Box<dyn Future<Output = Result<(WsSink, WsSource), String>> + Send>>;
+
+pub trait RuntimeHost: Send + Sync {
+    fn emit_value(&self, event: &str, payload: Value);
+    fn save_settings(&self, cfg: &DesktopSettings) -> Result<(), String>;
+    fn connect_ws(&self, url: String) -> WsConnectFut;
+}
+
+struct TauriRuntimeHost(AppHandle);
+
+impl RuntimeHost for TauriRuntimeHost {
+    fn emit_value(&self, event: &str, payload: Value) {
+        let _ = self.0.emit(event, payload);
+    }
+
+    fn save_settings(&self, cfg: &DesktopSettings) -> Result<(), String> {
+        save_settings(&self.0, cfg)
+    }
+
+    fn connect_ws(&self, url: String) -> WsConnectFut {
+        Box::pin(async move {
+            let (ws_stream, _) = connect_async(&url).await.map_err(|e| e.to_string())?;
+            let (write, read) = ws_stream.split();
+            Ok((Box::pin(write) as WsSink, Box::pin(read) as WsSource))
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct BackendManager {
-    app: AppHandle,
+    host: Arc<dyn RuntimeHost>,
     http: reqwest::Client,
     inner: Arc<Mutex<InnerState>>,
 }
@@ -103,6 +153,10 @@ pub struct BackendManager {
 impl BackendManager {
     pub fn new(app: AppHandle) -> Self {
         let settings = load_settings(&app);
+        Self::with_host(settings, Arc::new(TauriRuntimeHost(app)))
+    }
+
+    fn with_host(settings: DesktopSettings, host: Arc<dyn RuntimeHost>) -> Self {
         let default_mode = settings.mode;
         let default_armed = default_mode == CaptureMode::Meeting;
         let auto_visual = settings.auto_visual;
@@ -122,12 +176,13 @@ impl BackendManager {
             settings,
             ws_tx: None,
             ws_generation: 0,
+            ws_task: None,
             audio_handle: None,
             visual_task: None,
         };
 
         Self {
-            app,
+            host,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()
@@ -138,12 +193,12 @@ impl BackendManager {
 
     pub fn start_background_tasks(&self) {
         let mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
-            mgr.ws_connection_loop().await;
+        spawn_bg(async move {
+            mgr.restart_ws_loop().await;
         });
 
         let timer_mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
+        spawn_bg(async move {
             let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
@@ -158,6 +213,29 @@ impl BackendManager {
         });
     }
 
+    async fn restart_ws_loop(&self) {
+        let (gen, prev_task) = {
+            let mut g = self.inner.lock().await;
+            g.ws_generation += 1;
+            g.ws_tx = None;
+            g.connected = false;
+            (g.ws_generation, g.ws_task.take())
+        };
+        if let Some(old) = prev_task {
+            old.abort();
+        }
+        let mgr = self.clone();
+        let handle = spawn_bg(async move {
+            mgr.ws_connection_loop(gen).await;
+        });
+        let mut g = self.inner.lock().await;
+        if g.ws_generation == gen {
+            g.ws_task = Some(handle);
+        } else {
+            handle.abort();
+        }
+    }
+
     pub async fn snapshot(&self) -> DesktopRuntimeState {
         self.inner.lock().await.snapshot()
     }
@@ -168,7 +246,9 @@ impl BackendManager {
 
     pub async fn emit_state(&self) {
         let snap = self.snapshot().await;
-        let _ = self.app.emit("desktop:state", snap);
+        if let Ok(val) = serde_json::to_value(snap) {
+            self.host.emit_value("desktop:state", val);
+        }
     }
 
     fn ws_url_for(http_url: &str, client_id: &str) -> String {
@@ -187,33 +267,35 @@ impl BackendManager {
         }
     }
 
-    async fn ws_connection_loop(&self) {
+    async fn ws_connection_loop(&self, generation: u64) {
         loop {
-            let (server_url, client_id, generation) = {
-                let mut g = self.inner.lock().await;
-                g.ws_generation += 1;
-                (
-                    g.settings.server_url.clone(),
-                    g.settings.client_id.clone(),
-                    g.ws_generation,
-                )
+            let (server_url, client_id) = {
+                let g = self.inner.lock().await;
+                if g.ws_generation != generation {
+                    return;
+                }
+                (g.settings.server_url.clone(), g.settings.client_id.clone())
             };
 
             let ws_url = Self::ws_url_for(&server_url, &client_id);
-            match connect_async(&ws_url).await {
-                Ok((ws_stream, _)) => {
-                    let (mut write, mut read) = ws_stream.split();
+            match self.host.connect_ws(ws_url).await {
+                Ok((mut write, mut read)) => {
                     let (tx, mut rx) = mpsc::channel::<WsMsg>(256);
 
                     {
                         let mut g = self.inner.lock().await;
                         if g.ws_generation != generation {
-                            continue;
+                            drop(write);
+                            drop(read);
+                            return;
                         }
                         g.connected = true;
                         g.last_error = None;
                         g.ws_tx = Some(tx);
                     }
+                    crate::diag::log(&format!(
+                        "[ws] connected (gen={generation}, url={server_url})"
+                    ));
                     self.emit_state().await;
 
                     let write_task = tokio::spawn(async move {
@@ -224,10 +306,12 @@ impl BackendManager {
                         }
                     });
 
+                    let mut superseded = false;
                     while let Some(incoming) = read.next().await {
                         {
                             let g = self.inner.lock().await;
                             if g.ws_generation != generation {
+                                superseded = true;
                                 break;
                             }
                         }
@@ -235,34 +319,51 @@ impl BackendManager {
                             Ok(WsMsg::Text(text)) => {
                                 self.handle_server_json(&text).await;
                             }
-                            Ok(WsMsg::Close(_)) => break,
-                            Err(_) => break,
+                            Ok(WsMsg::Close(_)) => {
+                                crate::diag::log(&format!(
+                                    "[ws] server closed connection (gen={generation})"
+                                ));
+                                break;
+                            }
+                            Err(err) => {
+                                crate::diag::log(&format!(
+                                    "[ws] stream error (gen={generation}): {err}"
+                                ));
+                                break;
+                            }
                             _ => {}
                         }
                     }
 
                     write_task.abort();
+                    if superseded || self.inner.lock().await.ws_generation != generation {
+                        return;
+                    }
                     self.handle_ws_disconnected(generation).await;
                 }
                 Err(err) => {
                     let mut g = self.inner.lock().await;
-                    if g.ws_generation == generation {
-                        g.connected = false;
-                        g.ws_tx = None;
-                        g.last_error = Some(format!("Server offline ({server_url}): {err}"));
+                    if g.ws_generation != generation {
+                        return;
                     }
+                    g.connected = false;
+                    g.ws_tx = None;
+                    g.last_error = Some(format!("Server offline ({server_url}): {err}"));
                     drop(g);
                     self.emit_state().await;
                 }
             }
 
+            if self.inner.lock().await.ws_generation != generation {
+                return;
+            }
             tokio::time::sleep(Duration::from_secs(2)).await;
         }
     }
 
     async fn handle_ws_disconnected(&self, generation: u64) {
         let mut handle_to_stop: Option<Box<dyn AudioCaptureHandle>> = None;
-        let mut visual_to_abort: Option<JoinHandle<()>> = None;
+        let mut visual_to_abort: Option<BgHandle> = None;
         let mut was_active = false;
 
         {
@@ -292,7 +393,7 @@ impl BackendManager {
             tokio::task::spawn_blocking(move || handle.stop()).await.ok();
         }
         if was_active {
-            let _ = self.app.emit(
+            self.host.emit_value(
                 "backend:error",
                 json!({"message": "Connection to Mac server dropped; live capture stopped."}),
             );
@@ -323,7 +424,7 @@ impl BackendManager {
                     .unwrap_or(0) as usize;
 
                 let mut handle_to_stop: Option<Box<dyn AudioCaptureHandle>> = None;
-                let mut visual_to_abort: Option<JoinHandle<()>> = None;
+                let mut visual_to_abort: Option<BgHandle> = None;
 
                 {
                     let mut g = self.inner.lock().await;
@@ -334,7 +435,12 @@ impl BackendManager {
 
                     // Only bind client capture state if this socket owns a client session or went idle
                     if server_state == "idle" {
-                        if g.session_state != "idle" {
+                        let awaiting_start_ack = g.session_state != "idle"
+                            && g.session_id.is_none()
+                            && g.started_instant
+                                .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                        if g.session_state != "idle" && !awaiting_start_ack {
+                            crate::diag::log("[ws] server reported idle; stopping local capture");
                             g.session_state = "idle".to_string();
                             g.session_id = None;
                             g.started_instant = None;
@@ -364,11 +470,11 @@ impl BackendManager {
                     tokio::task::spawn_blocking(move || h.stop()).await.ok();
                 }
 
-                let _ = self.app.emit("backend:state", payload);
+                self.host.emit_value("backend:state", payload);
                 self.emit_state().await;
             }
             "segment" => {
-                let _ = self.app.emit("backend:segment", payload);
+                self.host.emit_value("backend:segment", payload);
             }
             "frame" => {
                 {
@@ -383,11 +489,11 @@ impl BackendManager {
                         g.frame_count += 1;
                     }
                 }
-                let _ = self.app.emit("backend:frame", payload);
+                self.host.emit_value("backend:frame", payload);
                 self.emit_state().await;
             }
             "model" => {
-                let _ = self.app.emit("backend:model", payload);
+                self.host.emit_value("backend:model", payload);
             }
             "error" => {
                 let msg = payload
@@ -395,11 +501,28 @@ impl BackendManager {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Server error")
                     .to_string();
+                crate::diag::log(&format!("[ws] server error: {msg}"));
+                let mut handle_to_stop: Option<Box<dyn AudioCaptureHandle>> = None;
+                let mut visual_to_abort: Option<BgHandle> = None;
                 {
                     let mut g = self.inner.lock().await;
                     g.last_error = Some(msg);
+                    if g.session_state != "idle" && g.session_id.is_none() {
+                        g.session_state = "idle".to_string();
+                        g.started_instant = None;
+                        g.paused_started = None;
+                        g.paused_total = Duration::ZERO;
+                        handle_to_stop = g.audio_handle.take();
+                        visual_to_abort = g.visual_task.take();
+                    }
                 }
-                let _ = self.app.emit("backend:error", payload);
+                if let Some(v) = visual_to_abort {
+                    v.abort();
+                }
+                if let Some(h) = handle_to_stop {
+                    tokio::task::spawn_blocking(move || h.stop()).await.ok();
+                }
+                self.host.emit_value("backend:error", payload);
                 self.emit_state().await;
             }
             _ => {}
@@ -446,17 +569,10 @@ impl BackendManager {
                     url: normalized.clone(),
                 });
             }
-            g.ws_generation += 1;
-            g.ws_tx = None;
-            g.connected = false;
-            save_settings(&self.app, &g.settings)?;
+            self.host.save_settings(&g.settings)?;
         }
 
-        // Trigger fresh loop iteration
-        let mgr = self.clone();
-        tauri::async_runtime::spawn(async move {
-            mgr.ws_connection_loop().await;
-        });
+        self.restart_ws_loop().await;
 
         Ok(self.snapshot().await)
     }
@@ -468,7 +584,7 @@ impl BackendManager {
             g.mode = mode;
             g.settings.mode = mode;
             g.mic_armed = default_armed;
-            save_settings(&self.app, &g.settings)?;
+            self.host.save_settings(&g.settings)?;
             if let Some(ref handle) = g.audio_handle {
                 handle.set_mic_armed(default_armed);
             }
@@ -535,8 +651,8 @@ impl BackendManager {
             ));
         };
 
-        let app_for_meter = self.app.clone();
-        let app_for_err = self.app.clone();
+        let host_for_meter = Arc::clone(&self.host);
+        let host_for_err = Arc::clone(&self.host);
         let tx_for_audio = ws_tx.clone();
         crate::diag::log("[server] start_session spawning platform capture");
 
@@ -551,10 +667,12 @@ impl BackendManager {
                     let _ = tx_for_audio.try_send(WsMsg::Binary(pcm16.into()));
                 }),
                 Box::new(move |meter| {
-                    let _ = app_for_meter.emit("desktop:meter", meter);
+                    if let Ok(val) = serde_json::to_value(meter) {
+                        host_for_meter.emit_value("desktop:meter", val);
+                    }
                 }),
                 Box::new(move |err| {
-                    let _ = app_for_err.emit("backend:error", json!({ "message": err }));
+                    host_for_err.emit_value("backend:error", json!({ "message": err }));
                 }),
             )
         })
@@ -715,7 +833,8 @@ impl BackendManager {
             .map_err(|e| format!("Invalid server response: {e}"))?;
 
         if body.get("saved").and_then(|v| v.as_bool()).unwrap_or(false) {
-            let _ = self.app.emit("desktop:grab-flash", json!({ "trigger": trigger }));
+            self.host
+                .emit_value("desktop:grab-flash", json!({ "trigger": trigger }));
         }
         Ok(body)
     }
@@ -725,7 +844,7 @@ impl BackendManager {
             let mut g = self.inner.lock().await;
             g.auto_visual = !g.auto_visual;
             g.settings.auto_visual = g.auto_visual;
-            save_settings(&self.app, &g.settings)?;
+            self.host.save_settings(&g.settings)?;
             (g.auto_visual, g.session_state == "recording")
         };
 
@@ -747,7 +866,7 @@ impl BackendManager {
             prev.abort();
         }
         let mgr = self.clone();
-        let handle = tauri::async_runtime::spawn(async move {
+        let handle = spawn_bg(async move {
             loop {
                 let (active, auto_on, vmode) = {
                     let guard = mgr.inner.lock().await;
@@ -767,7 +886,8 @@ impl BackendManager {
                         "change"
                     };
                     if let Err(err) = mgr.grab_frame(trigger).await {
-                        let _ = mgr.app.emit("backend:error", json!({ "message": err }));
+                        mgr.host
+                            .emit_value("backend:error", json!({ "message": err }));
                     }
                 }
                 let wait_ms = if vmode == "interval" { 15_000 } else { 2_500 };
@@ -809,20 +929,12 @@ impl BackendManager {
             }
             g.auto_visual = cleaned.auto_visual;
             g.settings = cleaned.clone();
-            save_settings(&self.app, &g.settings)?;
-            if changed {
-                g.ws_generation += 1;
-                g.ws_tx = None;
-                g.connected = false;
-            }
+            self.host.save_settings(&g.settings)?;
             changed
         };
 
         if server_changed {
-            let mgr = self.clone();
-            tauri::async_runtime::spawn(async move {
-                mgr.ws_connection_loop().await;
-            });
+            self.restart_ws_loop().await;
         }
         self.emit_state().await;
         Ok(self.snapshot().await)
@@ -830,5 +942,294 @@ impl BackendManager {
 
     pub async fn mic_gate_behavior(&self) -> MicGateBehavior {
         self.inner.lock().await.settings.mic_gate_behavior
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+
+    use tokio::io::DuplexStream;
+    use tokio_tungstenite::tungstenite::protocol::Role;
+    use tokio_tungstenite::WebSocketStream;
+
+    use super::*;
+
+    #[derive(Clone)]
+    struct MockServerCounts {
+        active: Arc<AtomicUsize>,
+        total_accepted: Arc<AtomicUsize>,
+    }
+
+    struct FakeHost {
+        events: StdMutex<Vec<(String, Value)>>,
+        servers: StdMutex<HashMap<String, MockServerCounts>>,
+    }
+
+    impl FakeHost {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                events: StdMutex::new(Vec::new()),
+                servers: StdMutex::new(HashMap::new()),
+            })
+        }
+
+        fn register_server(&self, base_url: &str) -> MockServerCounts {
+            let counts = MockServerCounts {
+                active: Arc::new(AtomicUsize::new(0)),
+                total_accepted: Arc::new(AtomicUsize::new(0)),
+            };
+            self.servers
+                .lock()
+                .unwrap()
+                .insert(base_url.to_string(), counts.clone());
+            counts
+        }
+
+        fn events(&self) -> Vec<(String, Value)> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl RuntimeHost for FakeHost {
+        fn emit_value(&self, event: &str, payload: Value) {
+            self.events.lock().unwrap().push((event.to_string(), payload));
+        }
+
+        fn save_settings(&self, _cfg: &DesktopSettings) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn connect_ws(&self, url: String) -> WsConnectFut {
+            let matched = {
+                let map = self.servers.lock().unwrap();
+                map.iter()
+                    .find(|(k, _)| {
+                        let suffix = k.trim_start_matches("http://");
+                        url.starts_with(&format!("ws://{suffix}"))
+                    })
+                    .map(|(_, v)| v.clone())
+            };
+
+            Box::pin(async move {
+                let Some(counts) = matched else {
+                    return Err(format!("No mock server for {url}"));
+                };
+
+                let (client_io, server_io): (DuplexStream, DuplexStream) =
+                    tokio::io::duplex(64 * 1024);
+                let client_ws =
+                    WebSocketStream::from_raw_socket(client_io, Role::Client, None).await;
+                let server_ws =
+                    WebSocketStream::from_raw_socket(server_io, Role::Server, None).await;
+
+                counts.total_accepted.fetch_add(1, Ordering::SeqCst);
+                counts.active.fetch_add(1, Ordering::SeqCst);
+
+                tokio::spawn(async move {
+                    let (mut write, mut read) = server_ws.split();
+                    let _ = write
+                        .send(WsMsg::Text(
+                            json!({ "type": "state", "state": "idle" })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+                    while let Some(msg) = read.next().await {
+                        match msg {
+                            Ok(WsMsg::Text(txt)) => {
+                                if let Ok(val) = serde_json::from_str::<Value>(&txt) {
+                                    if val.get("action").and_then(|v| v.as_str()) == Some("start") {
+                                        let _ = write
+                                            .send(WsMsg::Text(
+                                                json!({
+                                                    "type": "state",
+                                                    "state": "recording",
+                                                    "capture_mode": "client",
+                                                    "session": { "session_id": "sess_mock" },
+                                                    "visual": { "frame_count": 0 }
+                                                })
+                                                .to_string()
+                                                .into(),
+                                            ))
+                                            .await;
+                                    }
+                                }
+                            }
+                            Ok(WsMsg::Close(_)) | Err(_) => break,
+                            _ => {}
+                        }
+                    }
+                    counts.active.fetch_sub(1, Ordering::SeqCst);
+                });
+
+                let (w, r) = client_ws.split();
+                Ok((Box::pin(w) as WsSink, Box::pin(r) as WsSource))
+            })
+        }
+    }
+
+    struct DummyCapture {
+        stopped: Arc<AtomicBool>,
+    }
+
+    impl AudioCaptureHandle for DummyCapture {
+        fn set_mic_armed(&self, _armed: bool) {}
+        fn update_vad(&self, _enabled: bool, _threshold: f32) {}
+        fn stop(self: Box<Self>) {
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    fn test_manager(server_url: &str) -> (BackendManager, Arc<FakeHost>) {
+        let mut settings = DesktopSettings::default();
+        settings.server_url = server_url.to_string();
+        settings.client_id = "test-client-1".to_string();
+        let host = FakeHost::new();
+        let mgr = BackendManager::with_host(settings, host.clone());
+        (mgr, host)
+    }
+
+    #[tokio::test]
+    async fn stale_idle_before_start_ack_does_not_stop_recording() {
+        let (mgr, _host) = test_manager("http://127.0.0.1:8765");
+        let stopped = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_state = "recording".to_string();
+            g.started_instant = Some(Instant::now());
+            g.audio_handle = Some(Box::new(DummyCapture {
+                stopped: Arc::clone(&stopped),
+            }));
+        }
+
+        // Pre-ack idle broadcast must be ignored
+        mgr.handle_server_json(&json!({ "type": "state", "state": "idle" }).to_string())
+            .await;
+        assert!(!stopped.load(Ordering::SeqCst));
+        assert_eq!(mgr.snapshot().await.session_state, "recording");
+
+        // Server acknowledges session start
+        mgr.handle_server_json(
+            &json!({
+                "type": "state",
+                "state": "recording",
+                "capture_mode": "client",
+                "session": { "session_id": "sess_123" },
+                "visual": { "frame_count": 0 }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(mgr.snapshot().await.session_id.as_deref(), Some("sess_123"));
+
+        // Subsequent idle after ack stops local capture cleanly
+        mgr.handle_server_json(&json!({ "type": "state", "state": "idle" }).to_string())
+            .await;
+        assert!(stopped.load(Ordering::SeqCst));
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.session_state, "idle");
+        assert_eq!(snap.session_id, None);
+    }
+
+    #[tokio::test]
+    async fn server_error_before_start_ack_stops_local_capture() {
+        let (mgr, host) = test_manager("http://127.0.0.1:8765");
+        let stopped = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_state = "recording".to_string();
+            g.started_instant = Some(Instant::now());
+            g.audio_handle = Some(Box::new(DummyCapture {
+                stopped: Arc::clone(&stopped),
+            }));
+        }
+
+        mgr.handle_server_json(
+            &json!({ "type": "error", "message": "Max sessions reached" }).to_string(),
+        )
+        .await;
+
+        assert!(stopped.load(Ordering::SeqCst));
+        let snap = mgr.snapshot().await;
+        assert_eq!(snap.session_state, "idle");
+        assert_eq!(snap.last_error.as_deref(), Some("Max sessions reached"));
+        assert!(host.events().iter().any(|(ev, _)| ev == "backend:error"));
+    }
+
+    #[tokio::test]
+    async fn ws_disconnect_stops_active_capture_and_emits_error() {
+        let (mgr, host) = test_manager("http://127.0.0.1:8765");
+        let stopped = Arc::new(AtomicBool::new(false));
+        {
+            let mut g = mgr.inner.lock().await;
+            g.connected = true;
+            g.ws_generation = 7;
+            g.session_state = "recording".to_string();
+            g.session_id = Some("sess_abc".to_string());
+            g.audio_handle = Some(Box::new(DummyCapture {
+                stopped: Arc::clone(&stopped),
+            }));
+        }
+
+        mgr.handle_ws_disconnected(7).await;
+
+        assert!(stopped.load(Ordering::SeqCst));
+        let snap = mgr.snapshot().await;
+        assert!(!snap.connected);
+        assert_eq!(snap.session_state, "idle");
+        assert!(host.events().iter().any(|(ev, _)| ev == "backend:error"));
+    }
+
+    #[tokio::test]
+    async fn switching_servers_keeps_single_ws_connection_without_storm() {
+        let url_a = "http://127.0.0.1:18001".to_string();
+        let url_b = "http://192.168.1.50:8765".to_string();
+        let (mgr, host) = test_manager(&url_a);
+        let srv_a = host.register_server(&url_a);
+        let srv_b = host.register_server(&url_b);
+
+        mgr.restart_ws_loop().await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mgr.snapshot().await.connected && srv_a.active.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("connected to server A");
+
+        // Rapidly switch between SSH and Wi-Fi URLs
+        for url in [&url_b, &url_a, &url_b, &url_a, &url_b] {
+            mgr.set_server_url(url.clone()).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if mgr.snapshot().await.connected && srv_b.active.load(Ordering::SeqCst) == 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .expect("converged on server B");
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+
+        assert_eq!(srv_a.active.load(Ordering::SeqCst), 0);
+        assert_eq!(srv_b.active.load(Ordering::SeqCst), 1);
+        assert!(srv_a.total_accepted.load(Ordering::SeqCst) <= 4);
+        assert!(srv_b.total_accepted.load(Ordering::SeqCst) <= 4);
+
+        let ws_task = mgr.inner.lock().await.ws_task.take();
+        if let Some(t) = ws_task {
+            t.abort();
+        }
     }
 }
