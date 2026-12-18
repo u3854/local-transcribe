@@ -29,6 +29,15 @@ ClearScope = Literal["uploads_and_jobs", "sessions", "all"]
 
 
 _DT_PREFIX_RE = re.compile(r"^(\d{8}_\d{6})(?:_|$)")
+_CLIENT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+
+
+def sanitize_client_id(raw: str | None) -> str | None:
+    """Normalize an optional client isolation identifier (`^[A-Za-z0-9_-]{1,64}$`)."""
+    cleaned = str(raw or "").strip()
+    if not cleaned or not _CLIENT_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
 
 
 def sanitize_session_name(raw: str | None) -> str:
@@ -105,6 +114,7 @@ class CacheManager:
         source_type: str,
         model_id: str | None = None,
         name: str = "",
+        client_id: str | None = None,
     ) -> dict[str, Any]:
         """Create a new timestamped session folder inside `./.cache/sessions/`."""
         now = datetime.now()
@@ -113,7 +123,8 @@ class CacheManager:
         session_dir = self.settings.sessions_dir / session_id
         session_dir.mkdir(parents=True, exist_ok=True)
 
-        meta = {
+        norm_client_id = sanitize_client_id(client_id)
+        meta: dict[str, Any] = {
             "session_id": session_id,
             "name": sanitize_session_name(name),
             "created_at": now.isoformat(timespec="seconds"),
@@ -121,6 +132,8 @@ class CacheManager:
             "source_type": source_type,
             "model_id": model_id or self.settings.model_id,
         }
+        if norm_client_id is not None:
+            meta["client_id"] = norm_client_id
         (session_dir / "meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8"
         )
@@ -128,6 +141,25 @@ class CacheManager:
         (session_dir / "transcript.txt").touch()
         (session_dir / "frames").mkdir(parents=True, exist_ok=True)
         return meta
+
+    def get_session_client_id(self, session_id: str) -> str | None:
+        """Return the owning `client_id` for a session, raising FileNotFoundError if missing."""
+        session_dir = self._session_dir(session_id)
+        meta_path = session_dir / "meta.json"
+        if not meta_path.is_file():
+            raise FileNotFoundError(f"Session not found: {session_id}")
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            return None
+        return sanitize_client_id(meta.get("client_id"))
+
+    def verify_session_owner(self, session_id: str, client_id: str | None) -> None:
+        """Ensure `session_id` exists and belongs to `client_id` when scoped."""
+        owner = self.get_session_client_id(session_id)
+        norm_client_id = sanitize_client_id(client_id)
+        if norm_client_id is not None and owner != norm_client_id:
+            raise FileNotFoundError(f"Session not found: {session_id}")
 
     def rename_session(self, session_id: str, name: str) -> dict[str, Any]:
         """Update and persist the optional display/export name for a session."""
@@ -190,12 +222,13 @@ class CacheManager:
         with txt_path.open("a", encoding="utf-8") as f:
             f.write(line)
 
-    def list_sessions(self) -> list[dict[str, Any]]:
-        """Return all cached sessions ordered newest first."""
+    def list_sessions(self, *, client_id: str | None = None) -> list[dict[str, Any]]:
+        """Return cached sessions ordered newest first, optionally scoped to `client_id`."""
         sessions: list[dict[str, Any]] = []
         if not self.settings.sessions_dir.exists():
             return sessions
 
+        norm_client_id = sanitize_client_id(client_id)
         for path in sorted(self.settings.sessions_dir.iterdir(), reverse=True):
             if not path.is_dir():
                 continue
@@ -205,6 +238,8 @@ class CacheManager:
             try:
                 meta = json.loads(meta_file.read_text(encoding="utf-8"))
             except json.JSONDecodeError:
+                continue
+            if norm_client_id is not None and sanitize_client_id(meta.get("client_id")) != norm_client_id:
                 continue
             segments = self.read_segments(path.name)
             frames = self.list_session_frames(path.name)
@@ -392,26 +427,113 @@ class CacheManager:
                     zf.write(img_path, arcname=f"frames/{img_path.name}")
         return buf.getvalue()
 
-    def get_cache_stats(self) -> dict[str, Any]:
-        """Compute disk usage across all cache buckets."""
-        buckets = {
-            "sessions": self.settings.sessions_dir,
-            "uploads": self.settings.uploads_dir,
-            "jobs": self.settings.jobs_dir,
-            "certs": self.settings.certs_dir,
-            "bin": self.settings.bin_dir,
-        }
-        details: dict[str, dict[str, int]] = {}
-        total_bytes = 0
-        for name, directory in buckets.items():
-            size = _dir_size(directory)
-            count = _entry_count(directory)
-            details[name] = {"bytes": size, "items": count}
-            total_bytes += size
+    def _iter_job_entries(self) -> list[tuple[Path, dict[str, Any]]]:
+        """Return `(job_dir, meta_dict)` pairs for directories under `jobs_dir`."""
+        if not self.settings.jobs_dir.exists():
+            return []
+        entries: list[tuple[Path, dict[str, Any]]] = []
+        for path in self.settings.jobs_dir.iterdir():
+            if not path.is_dir():
+                continue
+            meta: dict[str, Any] = {}
+            meta_file = path / "meta.json"
+            if meta_file.is_file():
+                try:
+                    loaded = json.loads(meta_file.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        meta = loaded
+                except json.JSONDecodeError:
+                    meta = {}
+            entries.append((path, meta))
+        return entries
 
+    def _resolve_upload_path(self, raw_media_path: Any) -> Path | None:
+        """Return resolved `Path` if `raw_media_path` points to a file inside `uploads_dir`."""
+        if not raw_media_path or not isinstance(raw_media_path, str):
+            return None
+        try:
+            uploads_root = self.settings.uploads_dir.resolve()
+            candidate = Path(raw_media_path).resolve()
+        except OSError:
+            return None
+        if candidate == uploads_root or uploads_root not in candidate.parents:
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
+
+    def get_cache_stats(self, *, client_id: str | None = None) -> dict[str, Any]:
+        """Compute disk usage across cache buckets (global or scoped to `client_id`)."""
+        norm_client_id = sanitize_client_id(client_id)
+        if norm_client_id is None:
+            buckets = {
+                "sessions": self.settings.sessions_dir,
+                "uploads": self.settings.uploads_dir,
+                "jobs": self.settings.jobs_dir,
+                "certs": self.settings.certs_dir,
+                "bin": self.settings.bin_dir,
+            }
+            details: dict[str, dict[str, int]] = {}
+            total_bytes = 0
+            for name, directory in buckets.items():
+                size = _dir_size(directory)
+                count = _entry_count(directory)
+                details[name] = {"bytes": size, "items": count}
+                total_bytes += size
+
+            return {
+                "cache_dir": str(self.settings.cache_dir),
+                "total_bytes": total_bytes,
+                "total_human": _format_bytes_human(total_bytes),
+                "sessions_count": details["sessions"]["items"],
+                "jobs_count": details["jobs"]["items"],
+                "buckets": details,
+            }
+
+        sessions_bytes = 0
+        sessions_count = 0
+        if self.settings.sessions_dir.exists():
+            for path in self.settings.sessions_dir.iterdir():
+                if not path.is_dir():
+                    continue
+                meta_file = path / "meta.json"
+                if not meta_file.is_file():
+                    continue
+                try:
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                except json.JSONDecodeError:
+                    continue
+                if sanitize_client_id(meta.get("client_id")) == norm_client_id:
+                    sessions_bytes += _dir_size(path)
+                    sessions_count += 1
+
+        jobs_bytes = 0
+        jobs_count = 0
+        owned_uploads: set[Path] = set()
+        for job_dir, meta in self._iter_job_entries():
+            if sanitize_client_id(meta.get("client_id")) != norm_client_id:
+                continue
+            jobs_bytes += _dir_size(job_dir)
+            jobs_count += 1
+            up = self._resolve_upload_path(meta.get("source_media_path"))
+            if up is not None:
+                owned_uploads.add(up)
+
+        uploads_bytes = sum(p.stat().st_size for p in owned_uploads if p.is_file())
+        uploads_count = len(owned_uploads)
+        total_bytes = sessions_bytes + uploads_bytes + jobs_bytes
+        details = {
+            "sessions": {"bytes": sessions_bytes, "items": sessions_count},
+            "uploads": {"bytes": uploads_bytes, "items": uploads_count},
+            "jobs": {"bytes": jobs_bytes, "items": jobs_count},
+        }
         return {
             "cache_dir": str(self.settings.cache_dir),
+            "client_id": norm_client_id,
             "total_bytes": total_bytes,
+            "total_human": _format_bytes_human(total_bytes),
+            "sessions_count": sessions_count,
+            "jobs_count": jobs_count,
             "buckets": details,
         }
 
@@ -419,45 +541,99 @@ class CacheManager:
         self,
         scope: ClearScope = "uploads_and_jobs",
         *,
+        client_id: str | None = None,
         exclude_session_id: str | None = None,
         exclude_session_ids: Iterable[str] | None = None,
         exclude_job_id: str | None = None,
+        exclude_job_ids: Iterable[str] | None = None,
     ) -> dict[str, Any]:
-        """Remove cached files safely within the requested scope."""
+        """Remove cached files safely within the requested scope (optionally for one `client_id`)."""
         removed_bytes = 0
         removed_items = 0
+        removed_job_ids: list[str] = []
 
         excluded_sessions: set[str] = set(exclude_session_ids or ())
         if exclude_session_id:
             excluded_sessions.add(exclude_session_id)
-        excluded_jobs: set[str] = {exclude_job_id} if exclude_job_id else set()
+        excluded_jobs: set[str] = set(exclude_job_ids or ())
+        if exclude_job_id:
+            excluded_jobs.add(exclude_job_id)
 
-        targets: list[tuple[Path, set[str]]] = []
-        if scope in ("uploads_and_jobs", "all"):
-            targets.append((self.settings.uploads_dir, set()))
-            targets.append((self.settings.jobs_dir, excluded_jobs))
-        if scope in ("sessions", "all"):
-            targets.append((self.settings.sessions_dir, excluded_sessions))
+        norm_client_id = sanitize_client_id(client_id)
+        if norm_client_id is None:
+            targets: list[tuple[Path, set[str]]] = []
+            if scope in ("uploads_and_jobs", "all"):
+                targets.append((self.settings.uploads_dir, set()))
+                targets.append((self.settings.jobs_dir, excluded_jobs))
+            if scope in ("sessions", "all"):
+                targets.append((self.settings.sessions_dir, excluded_sessions))
 
-        for directory, exclude_names in targets:
-            if not directory.exists():
-                continue
-            for item in list(directory.iterdir()):
-                if item.name in exclude_names:
+            for directory, exclude_names in targets:
+                if not directory.exists():
                     continue
-                size = _dir_size(item) if item.is_dir() else item.stat().st_size
-                if item.is_dir():
+                for item in list(directory.iterdir()):
+                    if item.name in exclude_names:
+                        continue
+                    size = _dir_size(item) if item.is_dir() else item.stat().st_size
+                    if item.is_dir():
+                        if directory == self.settings.jobs_dir:
+                            removed_job_ids.append(item.name)
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        item.unlink(missing_ok=True)
+                    removed_bytes += size
+                    removed_items += 1
+        else:
+            if scope in ("uploads_and_jobs", "all"):
+                entries = self._iter_job_entries()
+                still_referenced_uploads: set[Path] = set()
+                jobs_to_delete: list[tuple[Path, Path | None]] = []
+                for job_dir, meta in entries:
+                    up = self._resolve_upload_path(meta.get("source_media_path"))
+                    is_owned = sanitize_client_id(meta.get("client_id")) == norm_client_id
+                    if is_owned and job_dir.name not in excluded_jobs:
+                        jobs_to_delete.append((job_dir, up))
+                    elif up is not None:
+                        still_referenced_uploads.add(up)
+
+                deleted_uploads: set[Path] = set()
+                for job_dir, up in jobs_to_delete:
+                    size = _dir_size(job_dir)
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    removed_bytes += size
+                    removed_items += 1
+                    removed_job_ids.append(job_dir.name)
+                    if up is not None and up not in still_referenced_uploads and up not in deleted_uploads and up.is_file():
+                        up_size = up.stat().st_size
+                        up.unlink(missing_ok=True)
+                        deleted_uploads.add(up)
+                        removed_bytes += up_size
+                        removed_items += 1
+
+            if scope in ("sessions", "all") and self.settings.sessions_dir.exists():
+                for item in list(self.settings.sessions_dir.iterdir()):
+                    if not item.is_dir() or item.name in excluded_sessions:
+                        continue
+                    meta_file = item / "meta.json"
+                    if not meta_file.is_file():
+                        continue
+                    try:
+                        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    except json.JSONDecodeError:
+                        continue
+                    if sanitize_client_id(meta.get("client_id")) != norm_client_id:
+                        continue
+                    size = _dir_size(item)
                     shutil.rmtree(item, ignore_errors=True)
-                else:
-                    item.unlink(missing_ok=True)
-                removed_bytes += size
-                removed_items += 1
+                    removed_bytes += size
+                    removed_items += 1
 
         return {
             "scope": scope,
             "removed_bytes": removed_bytes,
             "removed_items": removed_items,
-            "stats": self.get_cache_stats(),
+            "removed_job_ids": removed_job_ids,
+            "stats": self.get_cache_stats(client_id=norm_client_id),
         }
 
     def save_session_note(
@@ -713,3 +889,12 @@ def _entry_count(path: Path) -> int:
     if not path.exists():
         return 0
     return sum(1 for _ in path.iterdir())
+
+
+def _format_bytes_human(num_bytes: int) -> str:
+    size = float(max(0, num_bytes))
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or unit == "TB":
+            return f"{int(size)} {unit}" if unit == "B" else f"{size:.1f} {unit}"
+        size /= 1024
+    return "0 B"

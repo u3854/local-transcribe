@@ -42,8 +42,25 @@ export const desktopCommands = {
   toggleOverlayWindow: () => invoke<void>("toggle_overlay_window"),
 };
 
+let activeClientId: string | null = null;
+
+export function setApiClientId(clientId: string | null | undefined): void {
+  const cleaned = (clientId ?? "").trim();
+  activeClientId = cleaned || null;
+}
+
+export function withClientIdQuery(url: string): string {
+  if (!activeClientId) return url;
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}client_id=${encodeURIComponent(activeClientId)}`;
+}
+
 async function apiJson<T>(serverUrl: string, path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${serverUrl}${path}`, init);
+  const headers = new Headers(init?.headers ?? undefined);
+  if (activeClientId && !headers.has("X-Client-Id")) {
+    headers.set("X-Client-Id", activeClientId);
+  }
+  const res = await fetch(`${serverUrl}${path}`, { ...init, headers });
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
     try {
@@ -95,7 +112,9 @@ export const serverApi = {
       { method: "POST" }
     ),
   exportSessionUrl: (serverUrl: string, sessionId: string, fmt: "txt" | "md" | "srt", timestamps: boolean) =>
-    `${serverUrl}/api/sessions/${sessionId}/export?fmt=${fmt}&timestamps=${timestamps ? "true" : "false"}`,
+    withClientIdQuery(
+      `${serverUrl}/api/sessions/${sessionId}/export?fmt=${fmt}&timestamps=${timestamps ? "true" : "false"}`
+    ),
 
   // Notes & LLM
   getLlmStatus: (serverUrl: string) =>
@@ -156,7 +175,9 @@ export const serverApi = {
       method: "POST",
     }),
   exportNoteUrl: (serverUrl: string, sessionId: string, noteId: string, fmt: "auto" | "md" | "html") =>
-    `${serverUrl}/api/sessions/${sessionId}/notes/${noteId}/export?fmt=${fmt}`,
+    withClientIdQuery(
+      `${serverUrl}/api/sessions/${sessionId}/notes/${noteId}/export?fmt=${fmt}`
+    ),
 
   // SRT
   listSrtJobs: (serverUrl: string) => apiJson<{ jobs: SrtJob[] }>(serverUrl, "/api/srt/jobs"),
@@ -178,7 +199,7 @@ export const serverApi = {
       body: JSON.stringify({ path, language: language.trim() || null }),
     }),
   downloadSrtUrl: (serverUrl: string, jobId: string) =>
-    `${serverUrl}/api/srt/jobs/${jobId}/download`,
+    withClientIdQuery(`${serverUrl}/api/srt/jobs/${jobId}/download`),
   startSrtTranslate: (
     serverUrl: string,
     jobId: string,
@@ -195,7 +216,7 @@ export const serverApi = {
       body: JSON.stringify(payload),
     }),
   downloadTranslatedSrtUrl: (serverUrl: string, jobId: string, transId: string) =>
-    `${serverUrl}/api/srt/jobs/${jobId}/translations/${transId}/download`,
+    withClientIdQuery(`${serverUrl}/api/srt/jobs/${jobId}/translations/${transId}/download`),
 
   // Cache
   clearCache: (serverUrl: string, scope: "uploads_and_jobs" | "sessions" | "all") =>

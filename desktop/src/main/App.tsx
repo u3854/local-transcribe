@@ -13,7 +13,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { desktopCommands, formatClock, serverApi } from "../shared/api";
+import { desktopCommands, formatClock, serverApi, setApiClientId, withClientIdQuery } from "../shared/api";
 import { applyAccentColor } from "../shared/theme";
 import type {
   CaptureMode,
@@ -104,6 +104,7 @@ export default function App() {
     desktopCommands
       .getState()
       .then((initial) => {
+        setApiClientId(initial.settings.client_id);
         setState(initial);
         if (initial.session_id) setLastLiveSessionId(initial.session_id);
         if (initial.connected) refreshServerMeta(initial.server_url);
@@ -111,6 +112,7 @@ export default function App() {
       .catch(() => {});
 
     const unlistenState = listen<DesktopRuntimeState>("desktop:state", (ev) => {
+      setApiClientId(ev.payload.settings.client_id);
       if (ev.payload.session_id) {
         setLastLiveSessionId(ev.payload.session_id);
       }
@@ -477,7 +479,7 @@ export default function App() {
                     onClick={() => setLightboxFrame(frame)}
                   >
                     <img
-                      src={`${state.server_url}${frame.url}`}
+                      src={withClientIdQuery(`${state.server_url}${frame.url}`)}
                       alt={frame.target_label}
                       className="h-12 w-20 object-cover"
                     />
@@ -741,7 +743,7 @@ export default function App() {
                   type="button"
                   onClick={() =>
                     handleDownload(
-                      `${state.server_url}${lightboxFrame.url}`,
+                      withClientIdQuery(`${state.server_url}${lightboxFrame.url}`),
                       lightboxFrame.filename
                     )
                   }
@@ -760,7 +762,7 @@ export default function App() {
               </div>
             </div>
             <img
-              src={`${state.server_url}${lightboxFrame.url}`}
+              src={withClientIdQuery(`${state.server_url}${lightboxFrame.url}`)}
               alt={lightboxFrame.target_label}
               className="w-full max-h-[78vh] object-contain bg-black"
             />

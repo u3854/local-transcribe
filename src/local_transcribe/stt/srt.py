@@ -11,12 +11,12 @@ import wave
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Callable, Protocol
+from typing import Any, Callable, Iterable, Protocol
 
 import numpy as np
 
 from local_transcribe.config import Settings
-from local_transcribe.storage.cache import format_ms_srt
+from local_transcribe.storage.cache import format_ms_srt, sanitize_client_id
 from local_transcribe.visual.frames import VisualFrame, read_frame_records
 from local_transcribe.visual.video_frames import extract_video_keyframes, has_video_stream
 
@@ -46,6 +46,7 @@ class SrtJob:
     source_name: str
     extract_frames: bool = False
     language: str | None = None
+    client_id: str | None = None
     source_media_path: str | None = None
     has_video: bool = False
     status: str = "queued"  # queued | extracting | transcribing | done | error
@@ -65,6 +66,7 @@ class SrtJob:
         return {
             "job_id": self.job_id,
             "source_name": self.source_name,
+            "client_id": self.client_id,
             "extract_frames": self.extract_frames,
             "has_video": self.has_video,
             "can_extract_frames": bool(
@@ -345,6 +347,7 @@ class SrtJobManager:
         source_name: str | None = None,
         extract_frames: bool | None = None,
         language: str | None = None,
+        client_id: str | None = None,
     ) -> SrtJob:
         job_id = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         should_extract = (
@@ -353,11 +356,13 @@ class SrtJobManager:
             else bool(extract_frames)
         )
         norm_lang = (language or "").strip() or None
+        norm_client_id = sanitize_client_id(client_id)
         job = SrtJob(
             job_id=job_id,
             source_name=source_name or media_path.name,
             extract_frames=should_extract,
             language=norm_lang,
+            client_id=norm_client_id,
             source_media_path=str(media_path),
             has_video=has_video_stream(media_path, ffprobe_bin=self.settings.ffprobe_bin),
         )
@@ -374,15 +379,32 @@ class SrtJobManager:
         thread.start()
         return job
 
-    def get_job(self, job_id: str) -> SrtJob | None:
+    def get_job(self, job_id: str, *, client_id: str | None = None) -> SrtJob | None:
         with self._lock:
             job = self._jobs.get(job_id)
-            if job is not None:
-                return job
-        return self._load_job_from_disk(job_id)
+        if job is None:
+            job = self._load_job_from_disk(job_id)
+        if job is None:
+            return None
+        norm_client_id = sanitize_client_id(client_id)
+        if norm_client_id is not None and sanitize_client_id(job.client_id) != norm_client_id:
+            return None
+        return job
 
-    def list_jobs(self) -> list[dict[str, Any]]:
+    def purge_jobs(self, job_ids: Iterable[str] | None = None) -> None:
+        """Drop deleted job entries from the in-memory map."""
+        with self._lock:
+            if job_ids is None:
+                active = self._active_job_id
+                self._jobs = {active: self._jobs[active]} if active and active in self._jobs else {}
+                return
+            for jid in job_ids:
+                if jid != self._active_job_id:
+                    self._jobs.pop(jid, None)
+
+    def list_jobs(self, *, client_id: str | None = None) -> list[dict[str, Any]]:
         """List completed/known SRT jobs (in-memory + persisted on disk), newest first."""
+        norm_client_id = sanitize_client_id(client_id)
         jobs_by_id: dict[str, SrtJob] = {}
         if self.settings.jobs_dir.exists():
             for path in sorted(self.settings.jobs_dir.iterdir(), reverse=True):
@@ -395,14 +417,20 @@ class SrtJobManager:
             for job_id, job in self._jobs.items():
                 jobs_by_id[job_id] = job
         ordered = sorted(
-            jobs_by_id.values(), key=lambda j: j.created_at, reverse=True
+            (
+                j
+                for j in jobs_by_id.values()
+                if norm_client_id is None or sanitize_client_id(j.client_id) == norm_client_id
+            ),
+            key=lambda j: j.created_at,
+            reverse=True,
         )
         return [j.to_dict() for j in ordered]
 
     def _write_job_meta(self, job: SrtJob) -> None:
         job_dir = self.settings.jobs_dir / job.job_id
         job_dir.mkdir(parents=True, exist_ok=True)
-        payload = {
+        payload: dict[str, Any] = {
             "job_id": job.job_id,
             "source_name": job.source_name,
             "source_media_path": job.source_media_path,
@@ -412,6 +440,8 @@ class SrtJobManager:
             "frame_count": job.frame_count,
             "created_at": job.created_at,
         }
+        if job.client_id is not None:
+            payload["client_id"] = job.client_id
         (job_dir / "meta.json").write_text(
             json.dumps(payload, indent=2), encoding="utf-8"
         )
@@ -433,6 +463,7 @@ class SrtJobManager:
             job_id=job_dir.name,
             source_name=str(meta.get("source_name") or job_dir.name),
             extract_frames=bool(meta.get("extract_frames", False)),
+            client_id=sanitize_client_id(meta.get("client_id")),
             source_media_path=meta.get("source_media_path"),
             has_video=bool(meta.get("has_video", len(frames) > 0)),
             status="done",

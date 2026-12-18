@@ -27,6 +27,7 @@ export interface ShortcutSettings {
 }
 
 export interface DesktopSettings {
+  client_id?: string;
   server_url: string;
   saved_servers: ServerProfile[];
   mode: CaptureMode;

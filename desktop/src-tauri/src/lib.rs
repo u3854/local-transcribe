@@ -255,6 +255,7 @@ fn unique_download_path(dir: &Path, filename: &str) -> PathBuf {
 #[tauri::command]
 async fn download_export(
     app: AppHandle,
+    mgr: tauri::State<'_, BackendManager>,
     url: String,
     fallback_filename: String,
 ) -> Result<DownloadResult, String> {
@@ -263,8 +264,10 @@ async fn download_export(
         .build()
         .map_err(|e| format!("HTTP client error: {e}"))?;
 
+    let client_id = mgr.client_id().await;
     let resp = client
         .get(&url)
+        .header("X-Client-Id", &client_id)
         .send()
         .await
         .map_err(|e| format!("Export download failed: {e}"))?;

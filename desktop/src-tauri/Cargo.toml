@@ -1,6 +1,6 @@
 [package]
 name = "local-transcribe-desktop"
-version = "0.2.1"
+version = "0.3.0"
 description = "Sleek cross-platform desktop client for local-transcribe"
 authors = ["SahaUshnak"]
 edition = "2021"

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import numpy as np
-from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, PlainTextResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -47,6 +47,7 @@ from local_transcribe.storage.cache import (
     ClearScope,
     TranscriptSegment,
     format_ms_clock,
+    sanitize_client_id,
 )
 from local_transcribe.stt.srt import SrtJobManager
 from local_transcribe.stt.whisper_engine import WhisperEngine
@@ -151,6 +152,7 @@ class LiveSession:
 
         self.meta = session_meta
         self.session_id: str = session_meta["session_id"]
+        self.client_id: str | None = sanitize_client_id(session_meta.get("client_id"))
         self.capture_mode = mode
         self.source_type = source
         self.client_label = client_label
@@ -512,6 +514,7 @@ class LiveCoordinator:
         self._clients: set[WebSocket] = set()
         self._sessions: dict[str, LiveSession] = {}
         self._ws_session: dict[WebSocket, str] = {}
+        self._ws_client_id: dict[WebSocket, str | None] = {}
 
         self.default_visual_mode: Literal["change", "interval"] = settings.visual_mode_default
         self.default_visual_target: dict[str, Any] = {
@@ -566,17 +569,35 @@ class LiveCoordinator:
             },
         }
 
-    def status_dict_for_ws(self, ws: WebSocket | None = None) -> dict[str, Any]:
+    def status_dict_for_ws(
+        self,
+        ws: WebSocket | None = None,
+        *,
+        client_id: str | None = None,
+    ) -> dict[str, Any]:
         with self._lock:
-            summaries = [s.summary_dict() for s in self._sessions.values()]
+            scope_cid = sanitize_client_id(client_id)
+            if scope_cid is None and ws is not None:
+                scope_cid = self._ws_client_id.get(ws)
+
+            if scope_cid is not None:
+                visible_sessions = [
+                    s for s in self._sessions.values() if s.client_id == scope_cid
+                ]
+            else:
+                visible_sessions = list(self._sessions.values())
+
+            summaries = [s.summary_dict() for s in visible_sessions]
             server_busy = any(s.capture_mode == "server" for s in self._sessions.values())
             target_sess: LiveSession | None = None
             if ws is not None:
                 bound_id = self._ws_session.get(ws)
                 if bound_id and bound_id in self._sessions:
-                    target_sess = self._sessions[bound_id]
-            elif self._sessions:
-                target_sess = next(iter(self._sessions.values()))
+                    candidate = self._sessions[bound_id]
+                    if scope_cid is None or candidate.client_id == scope_cid:
+                        target_sess = candidate
+            elif visible_sessions:
+                target_sess = visible_sessions[0]
 
         base = target_sess.status_dict() if target_sess is not None else self._idle_status()
         base.update(
@@ -589,13 +610,15 @@ class LiveCoordinator:
         )
         return base
 
-    def status_dict(self) -> dict[str, Any]:
-        return self.status_dict_for_ws(None)
+    def status_dict(self, *, client_id: str | None = None) -> dict[str, Any]:
+        return self.status_dict_for_ws(None, client_id=client_id)
 
     async def register_client(self, ws: WebSocket) -> None:
         await ws.accept()
+        ws_cid = sanitize_client_id(ws.query_params.get("client_id"))
         with self._lock:
             self._clients.add(ws)
+            self._ws_client_id[ws] = ws_cid
         await ws.send_json({"type": "state", **self.status_dict_for_ws(ws)})
 
     async def unregister_client(self, ws: WebSocket) -> None:
@@ -603,6 +626,7 @@ class LiveCoordinator:
         with self._lock:
             self._clients.discard(ws)
             self._ws_session.pop(ws, None)
+            self._ws_client_id.pop(ws, None)
             for sid, sess in self._sessions.items():
                 if sess.owner_ws is ws and sess.capture_mode == "client":
                     owned_sid = sid
@@ -612,6 +636,7 @@ class LiveCoordinator:
 
     def subscribe_client(self, ws: WebSocket, *, session_id: str | None) -> dict[str, Any]:
         with self._lock:
+            ws_cid = self._ws_client_id.get(ws)
             if not session_id:
                 own_id = next(
                     (sid for sid, s in self._sessions.items() if s.owner_ws is ws),
@@ -622,6 +647,9 @@ class LiveCoordinator:
                 else:
                     self._ws_session.pop(ws, None)
             elif session_id in self._sessions:
+                sess = self._sessions[session_id]
+                if ws_cid is not None and sess.client_id != ws_cid:
+                    raise RuntimeError("Selected live session is no longer active.")
                 self._ws_session[ws] = session_id
             else:
                 raise RuntimeError("Selected live session is no longer active.")
@@ -635,21 +663,34 @@ class LiveCoordinator:
         prefer_server: bool = False,
     ) -> LiveSession | None:
         with self._lock:
+            ws_cid = self._ws_client_id.get(ws) if ws is not None else None
             if session_id:
-                return self._sessions.get(session_id)
+                sess = self._sessions.get(session_id)
+                if sess is not None and ws_cid is not None and sess.client_id != ws_cid:
+                    return None
+                return sess
             if ws is not None:
                 bound = self._ws_session.get(ws)
                 if bound and bound in self._sessions:
-                    return self._sessions[bound]
+                    sess = self._sessions[bound]
+                    if ws_cid is None or sess.client_id == ws_cid:
+                        return sess
                 for sess in self._sessions.values():
                     if sess.owner_ws is ws:
                         return sess
             if prefer_server:
                 for sess in self._sessions.values():
-                    if sess.capture_mode == "server":
+                    if sess.capture_mode == "server" and (
+                        ws_cid is None or sess.client_id == ws_cid
+                    ):
                         return sess
-            if len(self._sessions) == 1:
-                return next(iter(self._sessions.values()))
+            visible = (
+                [s for s in self._sessions.values() if s.client_id == ws_cid]
+                if ws_cid is not None
+                else list(self._sessions.values())
+            )
+            if len(visible) == 1:
+                return visible[0]
             return None
 
     def start_session(
@@ -663,6 +704,7 @@ class LiveCoordinator:
         visual_config: dict[str, Any] | None = None,
         client_label: str | None = None,
         session_name: str | None = None,
+        client_id: str | None = None,
         owner_ws: WebSocket | None = None,
     ) -> str:
         with self._lock:
@@ -699,11 +741,15 @@ class LiveCoordinator:
             resolved_label = (
                 (client_label or "Browser") if mode == "client" else socket.gethostname()
             )
+            resolved_client_id = sanitize_client_id(client_id)
+            if resolved_client_id is None and owner_ws is not None:
+                resolved_client_id = self._ws_client_id.get(owner_ws)
             session_meta = self.cache.create_session(
                 capture_mode=mode,
                 source_type=source,
                 model_id=str(self.engine.status().get("model_id") or self.settings.model_id),
                 name=session_name or "",
+                client_id=resolved_client_id,
             )
             session = LiveSession(
                 self,
@@ -782,7 +828,14 @@ class LiveCoordinator:
         for sid in self.active_session_ids:
             self.stop_session(session_id=sid)
 
-    def rename_session(self, session_id: str, name: str) -> dict[str, Any]:
+    def rename_session(
+        self,
+        session_id: str,
+        name: str,
+        *,
+        client_id: str | None = None,
+    ) -> dict[str, Any]:
+        self.cache.verify_session_owner(session_id, client_id)
         updated = self.cache.rename_session(session_id, name)
         with self._lock:
             sess = self._sessions.get(session_id)
@@ -884,7 +937,9 @@ class LiveCoordinator:
         capture_mode: str = "client",
         target_label: str = "Browser Screen",
         elapsed_ms: int | None = None,
+        client_id: str | None = None,
     ) -> dict[str, Any]:
+        self.cache.verify_session_owner(session_id, client_id)
         with self._lock:
             sess = self._sessions.get(session_id)
 
@@ -1162,6 +1217,35 @@ def create_app(
         cur: Settings = app.state.settings
         return cur.to_client_config()
 
+    def _client_id(request: Request) -> str | None:
+        return sanitize_client_id(
+            request.headers.get("X-Client-Id") or request.query_params.get("client_id")
+        )
+
+    def _require_session_owner(session_id: str, client_id: str | None) -> None:
+        try:
+            cache.verify_session_owner(session_id, client_id)
+        except FileNotFoundError:
+            raise HTTPException(status_code=404, detail="Session not found")
+
+    def _require_srt_job(job_id: str, client_id: str | None) -> Any:
+        job = srt_manager.get_job(job_id, client_id=client_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="SRT job not found")
+        return job
+
+    def _require_llm_job(llm_job_id: str, client_id: str | None) -> Any:
+        job = llm_manager.get_job(llm_job_id)
+        if job is None:
+            raise HTTPException(status_code=404, detail="LLM job not found")
+        if client_id is not None:
+            if job.kind == "notes":
+                _require_session_owner(job.target_id, client_id)
+            elif job.kind == "translate":
+                if srt_manager.get_job(job.target_id, client_id=client_id) is None:
+                    raise HTTPException(status_code=404, detail="LLM job not found")
+        return job
+
     def _format_frame(prefix: str, frame: Any) -> dict[str, Any]:
         return {
             **frame.to_dict(),
@@ -1170,8 +1254,9 @@ def create_app(
         }
 
     @app.get("/api/status")
-    async def get_status():
+    async def get_status(request: Request):
         cur: Settings = app.state.settings
+        cid = _client_id(request)
         lan_ip = detect_lan_ip()
         scheme = "https" if cur.https else "http"
         lan_url = f"{scheme}://{lan_ip}:{cur.port}" if lan_ip else None
@@ -1182,8 +1267,8 @@ def create_app(
             "sc_helper": sc_helper_status(cur),
             "sc_screen_helper": sc_screen_helper_status(cur),
             "model": whisper_engine.status(),
-            "live": coordinator.status_dict(),
-            "cache": cache.get_cache_stats(),
+            "live": coordinator.status_dict(client_id=cid),
+            "cache": cache.get_cache_stats(client_id=cid),
             "network": {
                 "bind_host": cur.host,
                 "port": cur.port,
@@ -1210,7 +1295,10 @@ def create_app(
         }
 
     @app.post("/api/live/visual/grab")
-    async def grab_live_visual_frame(session_id: str | None = Query(default=None)):
+    async def grab_live_visual_frame(request: Request, session_id: str | None = Query(default=None)):
+        cid = _client_id(request)
+        if session_id:
+            _require_session_owner(session_id, cid)
         try:
             return await asyncio.to_thread(
                 coordinator.grab_server_frame, session_id=session_id, trigger="manual"
@@ -1248,11 +1336,12 @@ def create_app(
         return whisper_engine.status()
 
     @app.get("/api/sessions")
-    async def list_sessions():
-        return {"sessions": cache.list_sessions()}
+    async def list_sessions(request: Request):
+        return {"sessions": cache.list_sessions(client_id=_client_id(request))}
 
     @app.get("/api/sessions/{session_id}")
-    async def get_session(session_id: str):
+    async def get_session(session_id: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             data = cache.get_session(session_id)
             frames = cache.list_session_frames(session_id)
@@ -1265,17 +1354,19 @@ def create_app(
             raise HTTPException(status_code=404, detail="Session not found")
 
     @app.patch("/api/sessions/{session_id}")
-    async def rename_session(session_id: str, req: RenameSessionRequest):
+    async def rename_session(session_id: str, req: RenameSessionRequest, request: Request):
+        cid = _client_id(request)
         try:
             updated = await asyncio.to_thread(
-                coordinator.rename_session, session_id, req.name
+                coordinator.rename_session, session_id, req.name, client_id=cid
             )
             return {"meta": updated}
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
 
     @app.get("/api/sessions/{session_id}/frames")
-    async def list_session_frames(session_id: str):
+    async def list_session_frames(session_id: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             frames = cache.list_session_frames(session_id)
         except FileNotFoundError:
@@ -1290,11 +1381,14 @@ def create_app(
     @app.post("/api/sessions/{session_id}/frames")
     async def upload_session_frame(
         session_id: str,
+        request: Request,
         file: UploadFile = File(...),
         trigger: FrameTrigger = Form(default="manual"),
         target_label: str = Form(default="Browser Screen"),
         elapsed_ms: int | None = Form(default=None),
     ):
+        cid = _client_id(request)
+        _require_session_owner(session_id, cid)
         raw_bytes = await file.read()
         if not raw_bytes:
             raise HTTPException(status_code=400, detail="Empty frame upload")
@@ -1309,6 +1403,7 @@ def create_app(
                 capture_mode="client",
                 target_label=target_label,
                 elapsed_ms=elapsed_ms,
+                client_id=cid,
             )
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
@@ -1316,7 +1411,8 @@ def create_app(
             raise HTTPException(status_code=400, detail=str(exc))
 
     @app.get("/api/sessions/{session_id}/frames/{filename}")
-    async def get_session_frame_image(session_id: str, filename: str):
+    async def get_session_frame_image(session_id: str, filename: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             path = cache.get_session_frame_path(session_id, filename)
         except FileNotFoundError:
@@ -1324,7 +1420,8 @@ def create_app(
         return FileResponse(path, media_type="image/jpeg")
 
     @app.delete("/api/sessions/{session_id}/frames/{filename}")
-    async def delete_session_frame(session_id: str, filename: str):
+    async def delete_session_frame(session_id: str, filename: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             removed = cache.delete_session_frame(session_id, filename)
         except FileNotFoundError:
@@ -1334,7 +1431,8 @@ def create_app(
         return {"deleted": True, "filename": Path(filename).name}
 
     @app.post("/api/sessions/{session_id}/frames/dedupe")
-    async def dedupe_session_frames(session_id: str):
+    async def dedupe_session_frames(session_id: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             res = await asyncio.to_thread(cache.dedupe_session_frames, session_id)
         except FileNotFoundError:
@@ -1349,9 +1447,11 @@ def create_app(
     @app.get("/api/sessions/{session_id}/export")
     async def export_session(
         session_id: str,
+        request: Request,
         fmt: Literal["txt", "md", "srt"] = Query(default="txt"),
         timestamps: bool = Query(default=cfg.include_timestamps_default),
     ):
+        _require_session_owner(session_id, _client_id(request))
         try:
             if fmt == "md" and cache.list_session_frames(session_id):
                 zip_bytes = await asyncio.to_thread(
@@ -1383,23 +1483,30 @@ def create_app(
         )
 
     @app.get("/api/cache")
-    async def get_cache():
-        return cache.get_cache_stats()
+    async def get_cache(request: Request):
+        return cache.get_cache_stats(client_id=_client_id(request))
 
     @app.post("/api/cache/clear")
-    async def clear_cache(req: ClearCacheRequest):
-        return cache.clear_cache(
+    async def clear_cache(req: ClearCacheRequest, request: Request):
+        res = cache.clear_cache(
             req.scope,
+            client_id=_client_id(request),
             exclude_session_ids=coordinator.active_session_ids,
             exclude_job_id=srt_manager.active_job_id,
         )
+        removed_ids = res.get("removed_job_ids") or []
+        if removed_ids:
+            srt_manager.purge_jobs(removed_ids)
+        return res
 
     @app.post("/api/srt/upload")
     async def upload_for_srt(
+        request: Request,
         file: UploadFile = File(...),
         extract_frames: bool | None = Form(default=None),
         language: str | None = Form(default=None),
     ):
+        cid = _client_id(request)
         safe_name = Path(file.filename or "upload.mp4").name
         dest_name = f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}_{safe_name}"
         dest_path = cfg.uploads_dir / dest_name
@@ -1426,11 +1533,13 @@ def create_app(
             source_name=safe_name,
             extract_frames=extract_frames,
             language=language,
+            client_id=cid,
         )
         return job.to_dict()
 
     @app.post("/api/srt/local")
-    async def local_path_for_srt(req: LocalSrtRequest):
+    async def local_path_for_srt(req: LocalSrtRequest, request: Request):
+        cid = _client_id(request)
         media_path = Path(req.path.strip()).expanduser()
         if not media_path.is_file():
             raise HTTPException(status_code=404, detail=f"File not found on server: {media_path}")
@@ -1439,14 +1548,13 @@ def create_app(
             source_name=media_path.name,
             extract_frames=req.extract_frames,
             language=req.language,
+            client_id=cid,
         )
         return job.to_dict()
 
     @app.get("/api/srt/jobs/{job_id}/frames")
-    async def get_srt_job_frames(job_id: str):
-        job = srt_manager.get_job(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="SRT job not found")
+    async def get_srt_job_frames(job_id: str, request: Request):
+        _require_srt_job(job_id, _client_id(request))
         frames = srt_manager.list_job_frames(job_id)
         return {
             "frames": [
@@ -1456,7 +1564,8 @@ def create_app(
         }
 
     @app.get("/api/srt/jobs/{job_id}/frames/{filename}")
-    async def get_srt_job_frame_image(job_id: str, filename: str):
+    async def get_srt_job_frame_image(job_id: str, filename: str, request: Request):
+        _require_srt_job(job_id, _client_id(request))
         try:
             path = srt_manager.get_job_frame_path(job_id, filename)
         except FileNotFoundError:
@@ -1464,16 +1573,13 @@ def create_app(
         return FileResponse(path, media_type="image/jpeg")
 
     @app.get("/api/srt/jobs/{job_id}")
-    async def get_srt_job(job_id: str):
-        job = srt_manager.get_job(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="SRT job not found")
-        return job.to_dict()
+    async def get_srt_job(job_id: str, request: Request):
+        return _require_srt_job(job_id, _client_id(request)).to_dict()
 
     @app.get("/api/srt/jobs/{job_id}/download")
-    async def download_srt_job(job_id: str):
-        job = srt_manager.get_job(job_id)
-        if job is None or job.srt_path is None or not job.srt_path.is_file():
+    async def download_srt_job(job_id: str, request: Request):
+        job = _require_srt_job(job_id, _client_id(request))
+        if job.srt_path is None or not job.srt_path.is_file():
             raise HTTPException(status_code=404, detail="SRT output not ready")
         stem = Path(job.source_name).stem or "subtitles"
         return FileResponse(
@@ -1639,28 +1745,29 @@ def create_app(
         }
 
     @app.get("/api/llm/jobs/{llm_job_id}")
-    async def get_llm_job(llm_job_id: str):
-        job = llm_manager.get_job(llm_job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="LLM job not found")
+    async def get_llm_job(llm_job_id: str, request: Request):
+        job = _require_llm_job(llm_job_id, _client_id(request))
         return job.to_dict()
 
     @app.get("/api/llm/jobs/{llm_job_id}/trace")
-    async def get_llm_job_trace(llm_job_id: str):
+    async def get_llm_job_trace(llm_job_id: str, request: Request):
+        _require_llm_job(llm_job_id, _client_id(request))
         trace = llm_manager.get_job_trace(llm_job_id)
         if trace is None:
             raise HTTPException(status_code=404, detail="Trace not found for LLM job")
         return _enrich_trace_urls(trace)
 
     @app.post("/api/llm/jobs/{llm_job_id}/cancel")
-    async def cancel_llm_job(llm_job_id: str):
+    async def cancel_llm_job(llm_job_id: str, request: Request):
+        _require_llm_job(llm_job_id, _client_id(request))
         job = llm_manager.cancel_job(llm_job_id)
         if job is None:
             raise HTTPException(status_code=404, detail="LLM job not found")
         return job.to_dict()
 
     @app.post("/api/sessions/{session_id}/notes")
-    async def start_session_notes(session_id: str, req: NotesGenerateRequest):
+    async def start_session_notes(session_id: str, req: NotesGenerateRequest, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             job = llm_manager.start_notes_job(
                 session_id,
@@ -1680,14 +1787,16 @@ def create_app(
         return job.to_dict()
 
     @app.get("/api/sessions/{session_id}/notes")
-    async def list_session_notes(session_id: str):
+    async def list_session_notes(session_id: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             return {"notes": cache.list_session_notes(session_id)}
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Session not found")
 
     @app.get("/api/sessions/{session_id}/notes/{note_id}/trace")
-    async def get_session_note_trace(session_id: str, note_id: str):
+    async def get_session_note_trace(session_id: str, note_id: str, request: Request):
+        _require_session_owner(session_id, _client_id(request))
         try:
             trace = cache.get_session_note_trace(session_id, note_id)
         except FileNotFoundError:
@@ -1698,8 +1807,10 @@ def create_app(
     async def export_session_note(
         session_id: str,
         note_id: str,
+        request: Request,
         fmt: Literal["auto", "md", "zip", "html"] = Query(default="auto"),
     ):
+        _require_session_owner(session_id, _client_id(request))
         try:
             if fmt == "html":
                 html_doc = await asyncio.to_thread(
@@ -1743,11 +1854,12 @@ def create_app(
             raise HTTPException(status_code=404, detail="Note not found")
 
     @app.get("/api/srt/jobs")
-    async def list_srt_jobs():
-        return {"jobs": srt_manager.list_jobs()}
+    async def list_srt_jobs(request: Request):
+        return {"jobs": srt_manager.list_jobs(client_id=_client_id(request))}
 
     @app.post("/api/srt/jobs/{job_id}/translate")
-    async def start_srt_translation(job_id: str, req: SrtTranslateRequest):
+    async def start_srt_translation(job_id: str, req: SrtTranslateRequest, request: Request):
+        _require_srt_job(job_id, _client_id(request))
         try:
             job = llm_manager.start_translate_job(
                 job_id,
@@ -1767,11 +1879,13 @@ def create_app(
         return job.to_dict()
 
     @app.get("/api/srt/jobs/{job_id}/translations")
-    async def list_srt_translations(job_id: str):
+    async def list_srt_translations(job_id: str, request: Request):
+        _require_srt_job(job_id, _client_id(request))
         return {"translations": cache.list_srt_translations(job_id)}
 
     @app.get("/api/srt/jobs/{job_id}/translations/{trans_id}/trace")
-    async def get_srt_translation_trace(job_id: str, trans_id: str):
+    async def get_srt_translation_trace(job_id: str, trans_id: str, request: Request):
+        _require_srt_job(job_id, _client_id(request))
         try:
             trace = cache.get_srt_translation_trace(job_id, trans_id)
         except FileNotFoundError:
@@ -1779,12 +1893,12 @@ def create_app(
         return _enrich_trace_urls(trace)
 
     @app.get("/api/srt/jobs/{job_id}/translations/{trans_id}/download")
-    async def download_srt_translation(job_id: str, trans_id: str):
+    async def download_srt_translation(job_id: str, trans_id: str, request: Request):
+        job = _require_srt_job(job_id, _client_id(request))
         try:
             path, meta = cache.get_srt_translation_path(job_id, trans_id)
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Translation not found")
-        job = srt_manager.get_job(job_id)
         stem = Path(job.source_name).stem if job else job_id
         lang_slug = "".join(
             ch.lower() if ch.isalnum() else "_"
@@ -1843,6 +1957,7 @@ def create_app(
                             visual_config=data.get("visual"),
                             client_label=data.get("client_label"),
                             session_name=data.get("name"),
+                            client_id=data.get("client_id"),
                             owner_ws=ws,
                         )
                     elif action == "subscribe":

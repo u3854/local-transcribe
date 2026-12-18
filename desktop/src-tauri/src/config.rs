@@ -81,9 +81,44 @@ fn default_accent_color() -> String {
     "mint".to_string()
 }
 
+pub fn generate_client_id() -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+
+    let hi = {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u8(1);
+        h.finish()
+    };
+    let lo = {
+        let mut h = RandomState::new().build_hasher();
+        h.write_u8(2);
+        h.finish()
+    };
+    format!(
+        "{:08x}-{:04x}-4{:03x}-{:04x}-{:012x}",
+        (hi >> 32) as u32,
+        ((hi >> 16) & 0xffff) as u16,
+        (hi & 0x0fff) as u16,
+        ((lo >> 48) & 0x3fff) | 0x8000,
+        lo & 0xffff_ffff_ffff
+    )
+}
+
+pub fn is_valid_client_id(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty()
+        && trimmed.len() <= 64
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopSettings {
+    #[serde(default = "generate_client_id")]
+    pub client_id: String,
     pub server_url: String,
     pub saved_servers: Vec<ServerProfile>,
     pub mode: CaptureMode,
@@ -103,6 +138,7 @@ pub struct DesktopSettings {
 impl Default for DesktopSettings {
     fn default() -> Self {
         Self {
+            client_id: generate_client_id(),
             server_url: "http://127.0.0.1:8765".to_string(),
             saved_servers: vec![ServerProfile {
                 name: "Local Mac".to_string(),
@@ -147,10 +183,18 @@ pub fn load_settings(app: &AppHandle) -> DesktopSettings {
         return DesktopSettings::default();
     };
     let Ok(text) = fs::read_to_string(&path) else {
-        return DesktopSettings::default();
+        let cfg = DesktopSettings::default();
+        let _ = save_settings(app, &cfg);
+        return cfg;
     };
     let mut cfg: DesktopSettings = serde_json::from_str(&text).unwrap_or_default();
     cfg.server_url = normalize_server_url(&cfg.server_url);
+    if !is_valid_client_id(&cfg.client_id) {
+        cfg.client_id = generate_client_id();
+        let _ = save_settings(app, &cfg);
+    } else if !text.contains("\"client_id\"") {
+        let _ = save_settings(app, &cfg);
+    }
     cfg
 }
 

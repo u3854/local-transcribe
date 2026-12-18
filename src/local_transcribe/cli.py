@@ -23,6 +23,7 @@ from local_transcribe.server.isolated_app import (
     launch_server_app,
     stop_server_app,
 )
+from local_transcribe.storage.cache import CacheManager, _format_bytes_human, sanitize_client_id
 from local_transcribe.stt.srt import extract_audio_wav, transcribe_wav_to_srt
 from local_transcribe.stt.whisper_engine import WhisperEngine
 from local_transcribe.visual.mac_capture import ensure_sc_screen_helper, list_capture_targets
@@ -223,6 +224,66 @@ def _cmd_server_app(args: argparse.Namespace, settings: Settings) -> None:
     )
 
 
+def _cmd_clear_cache(args: argparse.Namespace, settings: Settings) -> None:
+    raw_cid = getattr(args, "client_id", None)
+    client_id = sanitize_client_id(raw_cid) if raw_cid else None
+    if raw_cid and client_id is None:
+        print(f"Error: invalid client ID: {raw_cid!r}", file=sys.stderr)
+        sys.exit(1)
+
+    cache = CacheManager(settings)
+    stats = cache.get_cache_stats(client_id=client_id)
+    buckets = stats.get("buckets", {})
+    target_keys = ("sessions",) if args.scope == "sessions" else (
+        ("uploads", "jobs") if args.scope == "uploads_and_jobs" else ("sessions", "uploads", "jobs")
+    )
+    target_items = sum(int(buckets.get(k, {}).get("items", 0)) for k in target_keys)
+    target_bytes = sum(int(buckets.get(k, {}).get("bytes", 0)) for k in target_keys)
+
+    owner_desc = f"client '{client_id}'" if client_id else "ALL clients"
+    print(f"Cache directory: {settings.cache_dir}")
+    print(f"Scope: {args.scope} ({owner_desc})")
+    for key in target_keys:
+        info = buckets.get(key, {})
+        print(
+            f"  - {key}: {info.get('items', 0)} item(s) ({_format_bytes_human(int(info.get('bytes', 0)))})"
+        )
+
+    if target_items == 0:
+        print("Nothing to clear.")
+        return
+
+    server_status = get_server_app_status(settings)
+    if server_status.get("running"):
+        print(
+            f"Warning: LocalTranscribeServer.app is currently running "
+            f"(server PID {server_status.get('server_pid')}).",
+            file=sys.stderr,
+        )
+
+    if args.dry_run:
+        print(
+            f"[dry-run] Would remove {target_items} item(s) (~{_format_bytes_human(target_bytes)}); "
+            "preserving certs/, bin/, runtime_settings.json, and LocalTranscribeServer.app."
+        )
+        return
+
+    if not args.yes:
+        reply = input(
+            f"Delete {target_items} item(s) (~{_format_bytes_human(target_bytes)})? [y/N]: "
+        ).strip().lower()
+        if reply not in {"y", "yes"}:
+            print("Aborted.")
+            return
+
+    res = cache.clear_cache(args.scope, client_id=client_id)
+    print(
+        f"Cleared {res['removed_items']} item(s) "
+        f"({_format_bytes_human(int(res['removed_bytes']))}) from {settings.cache_dir}. "
+        "Preserved certs/, bin/, runtime_settings.json, and LocalTranscribeServer.app."
+    )
+
+
 def main() -> None:
     settings = get_settings()
     parser = argparse.ArgumentParser(prog="local-transcribe")
@@ -267,6 +328,33 @@ def main() -> None:
     sub.add_parser("windows", help="List capturable macOS windows & displays")
     sub.add_parser("setup-audio", help="Compile macOS ScreenCaptureKit audio & visual helpers")
 
+    clear_p = sub.add_parser(
+        "clear-cache",
+        help="Manually clear cached sessions, uploads, and SRT jobs on the server",
+    )
+    clear_p.add_argument(
+        "--scope",
+        choices=["all", "sessions", "uploads_and_jobs"],
+        default="all",
+        help="Which cache buckets to clear (default: all)",
+    )
+    clear_p.add_argument(
+        "--client-id",
+        default=None,
+        help="Optional client ID to scope clearing to one client (default: clear all clients)",
+    )
+    clear_p.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Show what would be removed without deleting anything",
+    )
+    clear_p.add_argument(
+        "-y",
+        "--yes",
+        action="store_true",
+        help="Skip interactive confirmation prompt",
+    )
+
     args = parser.parse_args()
     if args.command in (None, "serve"):
         if args.command is None:
@@ -282,3 +370,5 @@ def main() -> None:
         _cmd_windows(settings)
     elif args.command == "setup-audio":
         _cmd_setup_audio(settings)
+    elif args.command == "clear-cache":
+        _cmd_clear_cache(args, settings)

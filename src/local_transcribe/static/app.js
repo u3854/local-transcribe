@@ -1,5 +1,57 @@
 /* local-transcribe zero-build frontend */
 
+function _generateClientId() {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+  return `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function getClientId() {
+  const key = "lt_client_id";
+  let cid = "";
+  try {
+    cid = (localStorage.getItem(key) || "").trim();
+  } catch {
+    // ignore storage restriction
+  }
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(cid)) {
+    cid = _generateClientId();
+    try {
+      localStorage.setItem(key, cid);
+    } catch {
+      // ignore storage restriction
+    }
+  }
+  return cid;
+}
+
+function withClientIdQuery(url) {
+  const cid = getClientId();
+  const sep = url.includes("?") ? "&" : "?";
+  return `${url}${sep}client_id=${encodeURIComponent(cid)}`;
+}
+
+const _origFetch = window.fetch.bind(window);
+window.fetch = (input, init = {}) => {
+  if (typeof input === "string" && input.startsWith("/api/")) {
+    const headers = new Headers(init.headers || undefined);
+    if (!headers.has("X-Client-Id")) {
+      headers.set("X-Client-Id", getClientId());
+    }
+    return _origFetch(input, { ...init, headers });
+  }
+  return _origFetch(input, init);
+};
+
 const state = {
   config: null,
   ws: null,
@@ -486,7 +538,9 @@ async function refreshSessions() {
 /* --- WebSocket Live Coordination --- */
 function connectWebSocket() {
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
-  const ws = new WebSocket(`${proto}//${location.host}/ws/live`);
+  const ws = new WebSocket(
+    withClientIdQuery(`${proto}//${location.host}/ws/live`)
+  );
   ws.binaryType = "arraybuffer";
   state.ws = ws;
 
@@ -801,6 +855,7 @@ async function toggleStartStop() {
       action: "start",
       mode,
       source,
+      client_id: getClientId(),
       name: pendingName,
       device_id: $("server-device-select").value || null,
       audio_app: selectedApp
@@ -1206,7 +1261,7 @@ function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete =
     const card = document.createElement("div");
     card.className = "frame-card";
     const img = document.createElement("img");
-    img.src = frame.url;
+    img.src = withClientIdQuery(frame.url);
     img.loading = "lazy";
     img.alt = frame.target_label || "Visual cue";
 
@@ -1229,7 +1284,7 @@ function renderFrameStrip(containerEl, frames, { allowDelete = false, onDelete =
     card.appendChild(meta);
 
     card.addEventListener("click", () => {
-      $("lightbox-img").src = frame.url;
+      $("lightbox-img").src = withClientIdQuery(frame.url);
       const clockNote = frame.wall_time ? ` (${frame.wall_time})` : "";
       $("lightbox-caption").textContent = `${frameElapsed || ""}${clockNote} · ${frame.trigger} · ${frame.target_label || ""}`;
       $("frame-lightbox").hidden = false;
@@ -1395,7 +1450,9 @@ function exportCurrentSession(fmt) {
     return;
   }
   const includeTs = $("include-timestamps").checked;
-  window.location.href = `/api/sessions/${encodeURIComponent(sid)}/export?fmt=${fmt}&timestamps=${includeTs}`;
+  window.location.href = withClientIdQuery(
+    `/api/sessions/${encodeURIComponent(sid)}/export?fmt=${fmt}&timestamps=${includeTs}`
+  );
 }
 
 /* --- Video -> SRT --- */
@@ -1685,7 +1742,9 @@ function formatInlineMarkdown(escapedLine, sessionId) {
   // Render ![alt](frames/filename.jpg) directly from session frames endpoint
   out = out.replace(/!\[([^\]]*)\]\((frames\/[^)\s]+)\)/g, (_m, alt, relPath) => {
     const fname = relPath.replace(/^frames\//, "");
-    const src = `/api/sessions/${encodeURIComponent(sessionId)}/frames/${encodeURIComponent(fname)}`;
+    const src = withClientIdQuery(
+      `/api/sessions/${encodeURIComponent(sessionId)}/frames/${encodeURIComponent(fname)}`
+    );
     return `<figure class="notes-inline-figure"><img class="notes-inline-img" src="${src}" alt="${alt}" data-fname="${fname}" data-caption="${alt}" /><figcaption class="muted small">${alt}</figcaption></figure>`;
   });
   out = out.replace(/`([^`]+)`/g, "<code>$1</code>");
@@ -2611,7 +2670,9 @@ function bindEvents() {
   );
   $("download-srt-btn").addEventListener("click", () => {
     if (state.srt.activeJobId) {
-      window.location.href = `/api/srt/jobs/${encodeURIComponent(state.srt.activeJobId)}/download`;
+      window.location.href = withClientIdQuery(
+        `/api/srt/jobs/${encodeURIComponent(state.srt.activeJobId)}/download`
+      );
     }
   });
 
@@ -2659,12 +2720,16 @@ function bindEvents() {
   $("export-notes-btn").addEventListener("click", () => {
     const note = state.llm.currentNote;
     if (!note) return;
-    window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export`;
+    window.location.href = withClientIdQuery(
+      `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export`
+    );
   });
   $("export-notes-html-btn").addEventListener("click", () => {
     const note = state.llm.currentNote;
     if (!note) return;
-    window.location.href = `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export?fmt=html`;
+    window.location.href = withClientIdQuery(
+      `/api/sessions/${encodeURIComponent(note.session_id)}/notes/${encodeURIComponent(note.note_id)}/export?fmt=html`
+    );
   });
   $("view-notes-trace-btn").addEventListener("click", () => {
     const note = state.llm.currentNote;
@@ -2715,7 +2780,9 @@ function bindEvents() {
   $("download-translated-srt-btn").addEventListener("click", () => {
     const tr = state.llm.currentTranslation;
     if (tr) {
-      window.location.href = `/api/srt/jobs/${encodeURIComponent(tr.job_id)}/translations/${encodeURIComponent(tr.trans_id)}/download`;
+      window.location.href = withClientIdQuery(
+        `/api/srt/jobs/${encodeURIComponent(tr.job_id)}/translations/${encodeURIComponent(tr.trans_id)}/download`
+      );
     }
   });
   $("view-translate-trace-btn").addEventListener("click", () => {

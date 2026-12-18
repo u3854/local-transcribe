@@ -13,8 +13,8 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 use crate::audio::{self, AudioCaptureHandle};
 use crate::config::{
-    load_settings, normalize_server_url, save_settings, CaptureMode, DesktopSettings,
-    MicGateBehavior,
+    is_valid_client_id, load_settings, normalize_server_url, save_settings, CaptureMode,
+    DesktopSettings, MicGateBehavior,
 };
 use crate::visual;
 
@@ -162,31 +162,44 @@ impl BackendManager {
         self.inner.lock().await.snapshot()
     }
 
+    pub async fn client_id(&self) -> String {
+        self.inner.lock().await.settings.client_id.clone()
+    }
+
     pub async fn emit_state(&self) {
         let snap = self.snapshot().await;
         let _ = self.app.emit("desktop:state", snap);
     }
 
-    fn ws_url_for(http_url: &str) -> String {
+    fn ws_url_for(http_url: &str, client_id: &str) -> String {
         let base = normalize_server_url(http_url);
-        if let Some(rest) = base.strip_prefix("https://") {
+        let ws_base = if let Some(rest) = base.strip_prefix("https://") {
             format!("wss://{rest}/ws/live")
         } else if let Some(rest) = base.strip_prefix("http://") {
             format!("ws://{rest}/ws/live")
         } else {
             format!("ws://{base}/ws/live")
+        };
+        if client_id.is_empty() {
+            ws_base
+        } else {
+            format!("{ws_base}?client_id={client_id}")
         }
     }
 
     async fn ws_connection_loop(&self) {
         loop {
-            let (server_url, generation) = {
+            let (server_url, client_id, generation) = {
                 let mut g = self.inner.lock().await;
                 g.ws_generation += 1;
-                (g.settings.server_url.clone(), g.ws_generation)
+                (
+                    g.settings.server_url.clone(),
+                    g.settings.client_id.clone(),
+                    g.ws_generation,
+                )
             };
 
-            let ws_url = Self::ws_url_for(&server_url);
+            let ws_url = Self::ws_url_for(&server_url, &client_id);
             match connect_async(&ws_url).await {
                 Ok((ws_stream, _)) => {
                     let (mut write, mut read) = ws_stream.split();
@@ -566,6 +579,7 @@ impl BackendManager {
                 "mode": "client",
                 "source": source,
                 "client_label": "Desktop",
+                "client_id": settings.client_id,
                 "name": session_name.unwrap_or_default(),
                 "visual": {
                     "mode": settings.visual_mode,
@@ -648,11 +662,12 @@ impl BackendManager {
     }
 
     pub async fn grab_frame(&self, trigger: &str) -> Result<Value, String> {
-        let (sid, server_url, target, elapsed_ms) = {
+        let (sid, server_url, client_id, target, elapsed_ms) = {
             let g = self.inner.lock().await;
             (
                 g.session_id.clone(),
                 g.settings.server_url.clone(),
+                g.settings.client_id.clone(),
                 g.settings.visual_target.clone(),
                 g.elapsed_ms(),
             )
@@ -683,6 +698,7 @@ impl BackendManager {
         let resp = self
             .http
             .post(&url)
+            .header("X-Client-Id", &client_id)
             .multipart(form)
             .send()
             .await
@@ -781,6 +797,9 @@ impl BackendManager {
 
         let server_changed = {
             let mut g = self.inner.lock().await;
+            if !is_valid_client_id(&cleaned.client_id) {
+                cleaned.client_id = g.settings.client_id.clone();
+            }
             let changed = g.settings.server_url != cleaned.server_url;
             if changed && g.session_state != "idle" {
                 return Err("Stop the active session before changing the server URL.".to_string());
