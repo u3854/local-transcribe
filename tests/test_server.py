@@ -1134,3 +1134,55 @@ def test_lan_and_runtime_llm_config_endpoints(tmp_path: Path, monkeypatch) -> No
         assert lan_body["configured_host"] == "0.0.0.0"
         assert lan_body["restart_required"] is True
         assert "LOCAL_TRANSCRIBE_HOST=0.0.0.0" in (tmp_path / ".env").read_text(encoding="utf-8")
+
+
+def test_ws_ephemeral_dictation_does_not_persist_session(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("LOCAL_TRANSCRIBE_CACHE_DIR", str(tmp_path / ".cache"))
+    settings = load_settings(project_root=tmp_path)
+    engine = DummyWhisperEngine()
+    app = create_app(settings, engine=engine)
+
+    with TestClient(app) as client:
+        with client.websocket_connect("/ws/live") as ws:
+            initial = ws.receive_json()
+            assert initial["type"] == "state"
+            ws.send_json(
+                {
+                    "action": "start",
+                    "mode": "client",
+                    "source": "mic",
+                    "name": "Dictation",
+                    "ephemeral": True,
+                    "vad": {"silence_gap_sec": 0.25, "min_speech_sec": 0.1},
+                }
+            )
+            started_sid = None
+            deadline = time.monotonic() + 3.0
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg["type"] == "state" and msg["state"] == "recording":
+                    started_sid = msg["session"]["session_id"]
+                    break
+            assert started_sid is not None and started_sid.startswith("ephemeral_")
+
+            # Send 0.5s of loud sine wave then stop so server flushes and transcribes
+            t = np.arange(8000, dtype=np.float32) / 16000.0
+            pcm = (0.35 * np.sin(2 * np.pi * 440 * t) * 32767.0).astype("<i2").tobytes()
+            ws.send_bytes(pcm)
+            ws.send_json({"action": "stop"})
+
+            got_seg = False
+            deadline = time.monotonic() + 4.0
+            while time.monotonic() < deadline:
+                msg = ws.receive_json()
+                if msg["type"] == "segment":
+                    assert msg["segment"]["text"] == "Client audio transcribed"
+                    got_seg = True
+                if msg["type"] == "state" and msg["state"] == "idle":
+                    break
+            assert got_seg
+
+        # Zero session folders persisted and empty /api/sessions list
+        sessions_resp = client.get("/api/sessions").json()
+        assert sessions_resp["sessions"] == []
+        assert list((tmp_path / ".cache" / "sessions").iterdir()) == []

@@ -19,6 +19,7 @@ import type {
   CaptureMode,
   DesktopRuntimeState,
   DesktopSettings,
+  DictationResultPayload,
   LlmHealthStatus,
   LocalMeterPayload,
   ModelPreset,
@@ -112,12 +113,17 @@ export default function App() {
       .catch(() => {});
 
     const unlistenState = listen<DesktopRuntimeState>("desktop:state", (ev) => {
+      const isDictation = ev.payload.session_kind === "dictation";
       setApiClientId(ev.payload.settings.client_id);
-      if (ev.payload.session_id) {
+      if (ev.payload.session_id && !isDictation) {
         setLastLiveSessionId(ev.payload.session_id);
       }
       setState((prev) => {
-        if (ev.payload.connected && (!prev || !prev.connected || prev.session_id !== ev.payload.session_id)) {
+        if (
+          ev.payload.connected &&
+          !isDictation &&
+          (!prev || !prev.connected || prev.session_id !== ev.payload.session_id)
+        ) {
           refreshServerMeta(ev.payload.server_url);
         }
         if (ev.payload.session_state === "idle") {
@@ -125,7 +131,11 @@ export default function App() {
           setSysPeakPct(0);
           setMicPeakPct(0);
         }
-        if (ev.payload.session_state === "recording" && prev?.session_state === "idle") {
+        if (
+          !isDictation &&
+          ev.payload.session_state === "recording" &&
+          prev?.session_state === "idle"
+        ) {
           setViewingSessionId("__live__");
           setLastLiveSessionId(ev.payload.session_id ?? null);
           setSegments([]);
@@ -186,12 +196,24 @@ export default function App() {
       if (ev.payload?.message) showToast(ev.payload.message);
     });
 
+    const unlistenDictation = listen<DictationResultPayload>("desktop:dictation-result", (ev) => {
+      const p = ev.payload;
+      if (p.action === "pasted") {
+        showToast("Dictation pasted into active app");
+      } else if (p.action === "copied") {
+        showToast(p.reason || "Copied transcript to clipboard");
+      } else if (p.action === "empty") {
+        showToast("No speech detected during dictation");
+      }
+    });
+
     return () => {
       unlistenState.then((fn) => fn());
       unlistenMeter.then((fn) => fn());
       unlistenSeg.then((fn) => fn());
       unlistenFrame.then((fn) => fn());
       unlistenErr.then((fn) => fn());
+      unlistenDictation.then((fn) => fn());
     };
   }, []);
 
@@ -715,6 +737,7 @@ export default function App() {
         settings={state.settings}
         appVersion={state.app_version}
         logPath={state.log_path ?? null}
+        platform={state.platform}
         serverStatus={serverStatus}
         connected={state.connected}
         sessionActive={state.session_state !== "idle"}

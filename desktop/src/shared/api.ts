@@ -26,6 +26,15 @@ export const desktopCommands = {
     invoke<DesktopRuntimeState>("start_session", { sessionName: sessionName ?? null }),
   stopSession: () => invoke<DesktopRuntimeState>("stop_session"),
   toggleStartStop: () => invoke<DesktopRuntimeState>("toggle_start_stop"),
+  startDictation: () => invoke<DesktopRuntimeState>("start_dictation"),
+  stopDictation: () => invoke<DesktopRuntimeState>("stop_dictation"),
+  toggleDictation: () => invoke<DesktopRuntimeState>("toggle_dictation"),
+  quickCopyLatest: () => invoke<string>("quick_copy_latest"),
+  getAccessibilityStatus: (prompt = false) =>
+    invoke<boolean | null>("get_accessibility_status", { prompt }),
+  openAccessibilitySettings: () => invoke<void>("open_accessibility_settings"),
+  setOverlayFollowPaused: (paused: boolean) =>
+    invoke<void>("set_overlay_follow_paused", { paused }),
   togglePause: () => invoke<DesktopRuntimeState>("toggle_pause"),
   grabFrame: () => invoke<{ saved: boolean; skipped?: boolean; frame?: VisualFrame }>("grab_frame"),
   toggleAutoVisual: () => invoke<DesktopRuntimeState>("toggle_auto_visual"),

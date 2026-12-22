@@ -4,8 +4,11 @@ import { desktopCommands, serverApi } from "../../shared/api";
 import { ACCENT_PRESETS, applyAccentColor } from "../../shared/theme";
 import type {
   DesktopSettings,
+  DictationDelivery,
   InputDeviceInfo,
   LlmEndpointConfig,
+  OverlayFollowAnchor,
+  OverlayFollowMode,
   ServerStatus,
   VisualTargetsPayload,
 } from "../../shared/types";
@@ -15,6 +18,7 @@ interface SettingsModalProps {
   settings: DesktopSettings;
   appVersion?: string;
   logPath?: string | null;
+  platform?: string;
   serverStatus: ServerStatus | null;
   connected: boolean;
   sessionActive: boolean;
@@ -37,6 +41,7 @@ export default function SettingsModal({
   settings,
   appVersion,
   logPath,
+  platform,
   serverStatus,
   connected,
   sessionActive,
@@ -46,10 +51,12 @@ export default function SettingsModal({
   onRefreshLlmStatus,
   onToast,
 }: SettingsModalProps) {
+  const isMac = (platform ?? "macos") === "macos";
   const [draft, setDraft] = useState<DesktopSettings>(settings);
   const [devices, setDevices] = useState<InputDeviceInfo[]>([]);
   const [targetsPayload, setTargetsPayload] = useState<VisualTargetsPayload | null>(null);
   const [saving, setSaving] = useState(false);
+  const [axTrusted, setAxTrusted] = useState<boolean | null>(null);
 
   // Backend LAN / profile helpers
   const [profileName, setProfileName] = useState("");
@@ -92,7 +99,19 @@ export default function SettingsModal({
     setLlmTestOk(null);
     setLlmLoaded(false);
     refreshLocalHardware();
-  }, [open, settings]);
+    if (isMac) {
+      desktopCommands.getAccessibilityStatus(false).then(setAxTrusted).catch(() => {});
+    }
+  }, [open, settings, isMac]);
+
+  useEffect(() => {
+    if (!open || !isMac) return;
+    const onFocus = () => {
+      desktopCommands.getAccessibilityStatus(false).then(setAxTrusted).catch(() => {});
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [open, isMac]);
 
   useEffect(() => {
     if (!open) return;
@@ -740,15 +759,28 @@ export default function SettingsModal({
             <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
               Global Shortcuts (work while Zoom/Teams is focused)
             </h3>
-            <div className="grid grid-cols-3 gap-2.5">
+            <div className="grid grid-cols-2 gap-2.5">
               <div>
-                <label className="block text-zinc-400 mb-1">Start / Stop</label>
+                <label className="block text-zinc-400 mb-1">Start / Stop Session</label>
                 <input
                   value={draft.shortcuts.start_stop}
                   onChange={(e) =>
                     setDraft({
                       ...draft,
                       shortcuts: { ...draft.shortcuts, start_stop: e.target.value },
+                    })
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-zinc-400 mb-1">Dictate &amp; Paste</label>
+                <input
+                  value={draft.shortcuts.dictate ?? "Alt+Shift+D"}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      shortcuts: { ...draft.shortcuts, dictate: e.target.value },
                     })
                   }
                   className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 font-mono focus:outline-none"
@@ -782,6 +814,145 @@ export default function SettingsModal({
               </div>
             </div>
           </section>
+
+          {/* Live Dictation & Quick-Copy */}
+          <section className="space-y-3 border-t border-white/[0.07] pt-4">
+            <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+              Live Dictation &amp; Quick-Copy
+            </h3>
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="block text-zinc-400 mb-1">Delivery Mode</label>
+                <select
+                  value={draft.dictation_delivery ?? "burst"}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      dictation_delivery: e.target.value as DictationDelivery,
+                    })
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 focus:outline-none"
+                >
+                  <option value="burst">Burst (paste full text on stop)</option>
+                  <option value="streaming">Streaming (paste each phrase)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-zinc-400 mb-1">Dictation Hotkey Mode</label>
+                <select
+                  value={draft.dictation_hotkey_behavior ?? "toggle"}
+                  onChange={(e) =>
+                    setDraft({
+                      ...draft,
+                      dictation_hotkey_behavior: e.target.value as "toggle" | "hold",
+                    })
+                  }
+                  className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 focus:outline-none"
+                >
+                  <option value="toggle">Toggle Start / Stop</option>
+                  <option value="hold">Hold-to-Dictate</option>
+                </select>
+              </div>
+            </div>
+            <label className="flex items-center gap-2 cursor-pointer text-zinc-200">
+              <input
+                type="checkbox"
+                checked={draft.dictation_auto_paste ?? true}
+                onChange={(e) =>
+                  setDraft({ ...draft, dictation_auto_paste: e.target.checked })
+                }
+                className="accent-emerald-500"
+              />
+              <span>
+                Auto-paste into active external app (falls back to clipboard copy if blocked)
+              </span>
+            </label>
+            {isMac && (
+              <div className="rounded-lg bg-black/25 border border-white/[0.07] p-2.5 flex items-center justify-between gap-2">
+                <div className="text-[11px] text-zinc-300">
+                  macOS Accessibility:{" "}
+                  <span
+                    className={
+                      axTrusted
+                        ? "text-emerald-300 font-medium"
+                        : "text-amber-300 font-medium"
+                    }
+                  >
+                    {axTrusted === null
+                      ? "Checking..."
+                      : axTrusted
+                        ? "Granted (auto-paste & smooth window tracking ready)"
+                        : "Not granted (clipboard-only fallback active)"}
+                  </span>
+                </div>
+                {axTrusted === false && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      desktopCommands.getAccessibilityStatus(true).then(setAxTrusted).catch(() => {});
+                      desktopCommands.openAccessibilitySettings().catch(() => {});
+                    }}
+                    className="h-7 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-zinc-200 cursor-pointer shrink-0"
+                  >
+                    Enable
+                  </button>
+                )}
+              </div>
+            )}
+          </section>
+
+          {/* macOS Floating HUD Follow Behavior */}
+          {isMac && (
+            <section className="space-y-3 border-t border-white/[0.07] pt-4">
+              <h3 className="text-[11px] uppercase tracking-wider text-zinc-400 font-semibold">
+                Floating HUD Positioning (macOS)
+              </h3>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-zinc-400 mb-1">Follow Mode</label>
+                  <select
+                    value={draft.overlay_follow_mode ?? "fixed"}
+                    onChange={(e) =>
+                      setDraft({
+                        ...draft,
+                        overlay_follow_mode: e.target.value as OverlayFollowMode,
+                      })
+                    }
+                    className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 focus:outline-none"
+                  >
+                    <option value="fixed">Fixed (remember position)</option>
+                    <option value="display">Follow Active Display</option>
+                    <option value="window">Follow Active Window</option>
+                  </select>
+                </div>
+                {(draft.overlay_follow_mode ?? "fixed") === "window" && (
+                  <div>
+                    <label className="block text-zinc-400 mb-1">Window Anchor</label>
+                    <select
+                      value={draft.overlay_follow_anchor ?? "bottom_center"}
+                      onChange={(e) =>
+                        setDraft({
+                          ...draft,
+                          overlay_follow_anchor: e.target.value as OverlayFollowAnchor,
+                        })
+                      }
+                      className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 focus:outline-none"
+                    >
+                      <option value="bottom_center">Bottom Center</option>
+                      <option value="bottom_right">Bottom Right</option>
+                      <option value="top_center">Top Center</option>
+                      <option value="top_right">Top Right</option>
+                    </select>
+                  </div>
+                )}
+              </div>
+              <p className="text-[11px] text-zinc-400">
+                Active Display keeps the same relative screen spot across monitors. Active Window
+                docks to the focused external window (uses Accessibility for smooth tracking, with
+                automatic fallback).
+              </p>
+            </section>
+          )}
 
           {/* Appearance / Accent Color */}
           <section className="space-y-3 border-t border-white/[0.07] pt-4">

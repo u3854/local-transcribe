@@ -144,6 +144,7 @@ class LiveSession:
         visual_recording: bool,
         visual_mode: Literal["change", "interval"],
         visual_target: dict[str, Any],
+        ephemeral: bool = False,
     ) -> None:
         self.coordinator = coordinator
         self.settings = settings
@@ -157,6 +158,7 @@ class LiveSession:
         self.source_type = source
         self.client_label = client_label
         self.owner_ws = owner_ws
+        self.ephemeral = ephemeral
 
         self._lock = threading.Lock()
         self.state: Literal["idle", "recording", "paused"] = "recording"
@@ -462,7 +464,8 @@ class LiveSession:
                     source=source_label,
                     text=text,
                 )
-                self.cache.append_segment(self.session_id, seg)
+                if not self.ephemeral:
+                    self.cache.append_segment(self.session_id, seg)
 
                 self.coordinator._broadcast_session(
                     self.session_id,
@@ -705,6 +708,7 @@ class LiveCoordinator:
         client_label: str | None = None,
         session_name: str | None = None,
         client_id: str | None = None,
+        ephemeral: bool = False,
         owner_ws: WebSocket | None = None,
     ) -> str:
         with self._lock:
@@ -744,13 +748,27 @@ class LiveCoordinator:
             resolved_client_id = sanitize_client_id(client_id)
             if resolved_client_id is None and owner_ws is not None:
                 resolved_client_id = self._ws_client_id.get(owner_ws)
-            session_meta = self.cache.create_session(
-                capture_mode=mode,
-                source_type=source,
-                model_id=str(self.engine.status().get("model_id") or self.settings.model_id),
-                name=session_name or "",
-                client_id=resolved_client_id,
-            )
+            model_id = str(self.engine.status().get("model_id") or self.settings.model_id)
+            if ephemeral:
+                now = datetime.now()
+                session_meta = {
+                    "session_id": f"ephemeral_{now.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:8]}",
+                    "name": (session_name or "").strip(),
+                    "created_at": now.isoformat(timespec="seconds"),
+                    "capture_mode": mode,
+                    "source_type": source,
+                    "model_id": model_id,
+                    "client_id": resolved_client_id,
+                    "ephemeral": True,
+                }
+            else:
+                session_meta = self.cache.create_session(
+                    capture_mode=mode,
+                    source_type=source,
+                    model_id=model_id,
+                    name=session_name or "",
+                    client_id=resolved_client_id,
+                )
             session = LiveSession(
                 self,
                 settings=self.settings,
@@ -765,6 +783,7 @@ class LiveCoordinator:
                 visual_recording=vrec,
                 visual_mode=vmode,
                 visual_target=vtarget,
+                ephemeral=ephemeral,
             )
             session.start(device_id=device_id, audio_app=audio_app)
 
@@ -1958,6 +1977,7 @@ def create_app(
                             client_label=data.get("client_label"),
                             session_name=data.get("name"),
                             client_id=data.get("client_id"),
+                            ephemeral=bool(data.get("ephemeral", False)),
                             owner_ws=ws,
                         )
                     elif action == "subscribe":

@@ -33,6 +33,82 @@ pub trait AudioCaptureHandle: Send {
     fn stop(self: Box<Self>);
 }
 
+struct MicOnlyCaptureHandle {
+    stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    gate: std::sync::Arc<std::sync::Mutex<vad::MicSpeechGate>>,
+    threads: Vec<std::thread::JoinHandle<()>>,
+}
+
+impl AudioCaptureHandle for MicOnlyCaptureHandle {
+    fn set_mic_armed(&self, armed: bool) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.set_armed(armed);
+        }
+    }
+
+    fn update_vad(&self, enabled: bool, threshold: f32) {
+        if let Ok(mut g) = self.gate.lock() {
+            g.set_vad(enabled, threshold);
+        }
+    }
+
+    fn stop(mut self: Box<Self>) {
+        self.stop_flag
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        for h in self.threads.drain(..) {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Start a fast microphone-only capture stream for live dictation (no ScreenCaptureKit
+/// or WASAPI loopback needed, so no Screen Recording permission is required on macOS).
+pub fn start_mic_only_capture(
+    mic_device_name: Option<String>,
+    vad_enabled: bool,
+    vad_threshold: f32,
+    on_pcm16: Box<dyn Fn(Vec<u8>) + Send + Sync>,
+    on_meter: Box<dyn Fn(LocalMeterPayload) + Send + Sync>,
+    on_error: Box<dyn Fn(String) + Send + Sync>,
+) -> Result<Box<dyn AudioCaptureHandle>, String> {
+    use std::collections::VecDeque;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    let gate = Arc::new(Mutex::new(vad::MicSpeechGate::new(
+        true,
+        vad_enabled,
+        vad_threshold,
+    )));
+    let mic_buf = Arc::new(Mutex::new(VecDeque::<f32>::with_capacity(
+        mic::TARGET_SAMPLE_RATE,
+    )));
+
+    let err_arc: Arc<dyn Fn(String) + Send + Sync> = Arc::from(on_error);
+    let pcm_arc: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::from(on_pcm16);
+    let meter_arc: Arc<dyn Fn(LocalMeterPayload) + Send + Sync> = Arc::from(on_meter);
+
+    let mic_thread = mic::spawn_mic_thread(
+        mic_device_name,
+        Arc::clone(&stop_flag),
+        Arc::clone(&mic_buf),
+        err_arc,
+    )?;
+    let mixer_thread = mixer::spawn_mic_only_mixer_thread(
+        Arc::clone(&stop_flag),
+        Arc::clone(&gate),
+        mic_buf,
+        pcm_arc,
+        meter_arc,
+    );
+
+    Ok(Box::new(MicOnlyCaptureHandle {
+        stop_flag,
+        gate,
+        threads: vec![mic_thread, mixer_thread],
+    }))
+}
+
 pub fn list_input_devices() -> Vec<InputDeviceInfo> {
     use cpal::traits::{DeviceTrait, HostTrait};
     let host = cpal::default_host();

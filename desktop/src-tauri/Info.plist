@@ -6,5 +6,7 @@
   <string>Local Transcribe captures your microphone audio during Meeting sessions.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Local Transcribe captures system/call audio and screengrabs on your device.</string>
+  <key>LSUIElement</key>
+  <true/>
 </dict>
 </plist>

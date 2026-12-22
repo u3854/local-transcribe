@@ -3,6 +3,7 @@ mod client;
 mod config;
 mod diag;
 mod macos_window;
+mod paste;
 mod visual;
 mod windows_window;
 
@@ -18,14 +19,27 @@ use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
 use audio::InputDeviceInfo;
 use client::server::{BackendManager, DesktopRuntimeState};
-use config::{CaptureMode, DesktopSettings, MicGateBehavior, MonitorBounds, WindowPosition};
+use config::{
+    CaptureMode, DesktopSettings, MicGateBehavior, MonitorBounds, OverlayFollowMode, WindowPosition,
+};
 use visual::VisualTargetsPayload;
 
-#[derive(Default)]
 struct OverlayPositionTracker {
     restore_ready: AtomicBool,
+    persist_enabled: AtomicBool,
     pending: StdMutex<Option<WindowPosition>>,
     seq: AtomicU64,
+}
+
+impl Default for OverlayPositionTracker {
+    fn default() -> Self {
+        Self {
+            restore_ready: AtomicBool::new(false),
+            persist_enabled: AtomicBool::new(true),
+            pending: StdMutex::new(None),
+            seq: AtomicU64::new(0),
+        }
+    }
 }
 
 fn collect_monitor_bounds(app: &AppHandle, overlay: &tauri::WebviewWindow) -> Vec<MonitorBounds> {
@@ -67,7 +81,7 @@ fn restore_overlay_position(
     };
     let monitors = collect_monitor_bounds(app, overlay);
     let size = overlay.outer_size().ok();
-    let win_w = size.map(|s| s.width as i32).unwrap_or(176);
+    let win_w = size.map(|s| s.width as i32).unwrap_or(236);
     let win_h = size.map(|s| s.height as i32).unwrap_or(46);
     if let Some(target) = config::clamp_overlay_position(saved_pos, win_w, win_h, &monitors) {
         let _ = overlay.set_position(Position::Physical(PhysicalPosition::new(
@@ -169,6 +183,28 @@ fn register_shortcuts_from_settings(app: &AppHandle, settings: &DesktopSettings)
         .map_err(|e| format!("Failed registering Mic Gate shortcut '{mic_key}': {e}"))?;
     }
 
+    let dictate_key = settings.shortcuts.dictate.trim().to_string();
+    if !dictate_key.is_empty() {
+        gs.on_shortcut(dictate_key.as_str(), |app_handle, _shortcut, event| {
+            let mgr = app_handle.state::<BackendManager>().inner().clone();
+            let app_cloned = app_handle.clone();
+            let ev_state = event.state;
+            tauri::async_runtime::spawn(async move {
+                let behavior = mgr.dictation_hotkey_behavior().await;
+                let res = match (behavior, ev_state) {
+                    (MicGateBehavior::Toggle, ShortcutState::Pressed) => mgr.toggle_dictation().await,
+                    (MicGateBehavior::Hold, ShortcutState::Pressed) => mgr.start_dictation().await,
+                    (MicGateBehavior::Hold, ShortcutState::Released) => mgr.stop_dictation().await,
+                    _ => return,
+                };
+                if let Err(err) = res {
+                    let _ = app_cloned.emit("backend:error", serde_json::json!({ "message": err }));
+                }
+            });
+        })
+        .map_err(|e| format!("Failed registering Dictate shortcut '{dictate_key}': {e}"))?;
+    }
+
     Ok(())
 }
 
@@ -225,6 +261,41 @@ async fn toggle_start_stop(mgr: State<'_, BackendManager>) -> Result<DesktopRunt
 }
 
 #[tauri::command]
+async fn start_dictation(mgr: State<'_, BackendManager>) -> Result<DesktopRuntimeState, String> {
+    mgr.start_dictation().await
+}
+
+#[tauri::command]
+async fn stop_dictation(mgr: State<'_, BackendManager>) -> Result<DesktopRuntimeState, String> {
+    mgr.stop_dictation().await
+}
+
+#[tauri::command]
+async fn toggle_dictation(mgr: State<'_, BackendManager>) -> Result<DesktopRuntimeState, String> {
+    mgr.toggle_dictation().await
+}
+
+#[tauri::command]
+async fn quick_copy_latest(mgr: State<'_, BackendManager>) -> Result<String, String> {
+    mgr.quick_copy_latest().await
+}
+
+#[tauri::command]
+fn get_accessibility_status(prompt: Option<bool>) -> Option<bool> {
+    paste::accessibility_trusted(prompt.unwrap_or(false))
+}
+
+#[tauri::command]
+fn open_accessibility_settings() {
+    paste::open_accessibility_settings();
+}
+
+#[tauri::command]
+fn set_overlay_follow_paused(paused: bool) {
+    macos_window::set_follow_paused(paused);
+}
+
+#[tauri::command]
 async fn toggle_pause(mgr: State<'_, BackendManager>) -> Result<DesktopRuntimeState, String> {
     mgr.toggle_pause().await
 }
@@ -247,6 +318,18 @@ async fn update_settings(
 ) -> Result<DesktopRuntimeState, String> {
     let next = mgr.update_settings(settings.clone()).await?;
     register_shortcuts_from_settings(&app, &next.settings)?;
+    let (follow_mode, follow_anchor) = mgr.follow_config().await;
+    if let Some(tracker) = app.try_state::<OverlayPositionTracker>() {
+        tracker
+            .persist_enabled
+            .store(follow_mode == OverlayFollowMode::Fixed, Ordering::SeqCst);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(overlay) = app.get_webview_window("overlay") {
+        macos_window::set_follow_config(&overlay, follow_mode, follow_anchor);
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = follow_anchor;
     Ok(next)
 }
 
@@ -420,6 +503,8 @@ pub fn run() {
                     let app = window.app_handle();
                     if let Some(tracker) = app.try_state::<OverlayPositionTracker>() {
                         if tracker.restore_ready.load(Ordering::SeqCst)
+                            && tracker.persist_enabled.load(Ordering::SeqCst)
+                            && !macos_window::is_programmatic_move_recent()
                             && !window.is_minimized().unwrap_or(false)
                             && config::is_valid_window_position(pos.x, pos.y)
                         {
@@ -457,16 +542,56 @@ pub fn run() {
         .setup(|app| {
             let handle = app.handle().clone();
             diag::init(&handle);
+            paste::init_foreground_tracker();
             let manager = BackendManager::new(handle.clone());
             manager.start_background_tasks();
             let initial_settings = config::load_settings(&handle);
             app.manage(manager);
-            app.manage(OverlayPositionTracker::default());
+            let tracker = OverlayPositionTracker::default();
+            tracker.persist_enabled.store(
+                initial_settings.overlay_follow_mode == OverlayFollowMode::Fixed,
+                Ordering::SeqCst,
+            );
+            app.manage(tracker);
 
+            #[cfg(target_os = "macos")]
+            {
+                // Accessory policy is required on macOS so WindowServer honors
+                // CanJoinAllSpaces | FullScreenAuxiliary over third-party full-screen Spaces
+                // (e.g. full-screen Code - OSS, Zoom, Chrome). Companion window remains accessible
+                // from the Floating HUD Expand button and the menu-bar tray icon.
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
+                let overlay = tauri::WebviewWindowBuilder::new(
+                    &handle,
+                    "overlay",
+                    tauri::WebviewUrl::App("overlay.html".into()),
+                )
+                .title("Local Transcribe HUD")
+                .inner_size(236.0, 46.0)
+                .decorations(false)
+                .transparent(true)
+                .always_on_top(true)
+                .accept_first_mouse(true)
+                .resizable(false)
+                .skip_taskbar(true)
+                .shadow(false)
+                .visible(false)
+                .build()?;
+
+                restore_overlay_position(&handle, &overlay, initial_settings.overlay_position);
+                macos_window::configure_overlay_window(&overlay);
+                macos_window::set_follow_config(
+                    &overlay,
+                    initial_settings.overlay_follow_mode,
+                    initial_settings.overlay_follow_anchor,
+                );
+                let _ = overlay.show();
+            }
+
+            #[cfg(not(target_os = "macos"))]
             if let Some(overlay) = app.get_webview_window("overlay") {
                 restore_overlay_position(&handle, &overlay, initial_settings.overlay_position);
-                #[cfg(target_os = "macos")]
-                macos_window::configure_overlay_window(&overlay);
                 #[cfg(target_os = "windows")]
                 windows_window::configure_overlay_window(&overlay);
             }
@@ -529,6 +654,13 @@ pub fn run() {
             start_session,
             stop_session,
             toggle_start_stop,
+            start_dictation,
+            stop_dictation,
+            toggle_dictation,
+            quick_copy_latest,
+            get_accessibility_status,
+            open_accessibility_settings,
+            set_overlay_follow_paused,
             toggle_pause,
             grab_frame,
             toggle_auto_visual,

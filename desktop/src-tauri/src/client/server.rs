@@ -33,8 +33,10 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message as WsMsg};
 use crate::audio::{self, AudioCaptureHandle};
 use crate::config::{
     is_valid_client_id, load_settings, normalize_server_url, save_settings, CaptureMode,
-    DesktopSettings, MicGateBehavior, WindowPosition,
+    DesktopSettings, DictationDelivery, MicGateBehavior, OverlayFollowAnchor, OverlayFollowMode,
+    WindowPosition,
 };
+use crate::paste::{self, PasteOutcome};
 use crate::visual;
 
 #[derive(Debug, Clone, Serialize)]
@@ -46,6 +48,11 @@ pub struct DesktopRuntimeState {
     pub server_url: String,
     pub session_id: Option<String>,
     pub session_state: String,
+    pub session_kind: String,
+    pub dictation_finalizing: bool,
+    pub last_transcript_text: String,
+    pub last_dictation_text: String,
+    pub accessibility_trusted: Option<bool>,
     pub mode: CaptureMode,
     pub mic_armed: bool,
     pub auto_visual: bool,
@@ -59,6 +66,12 @@ struct InnerState {
     connected: bool,
     session_id: Option<String>,
     session_state: String,
+    session_kind: String,
+    dictation_finalizing: bool,
+    dictation_finalize_gen: u64,
+    dictation_chunks: Vec<String>,
+    last_transcript_text: String,
+    last_dictation_text: String,
     mode: CaptureMode,
     mic_armed: bool,
     auto_visual: bool,
@@ -102,6 +115,11 @@ impl InnerState {
             server_url: self.settings.server_url.clone(),
             session_id: self.session_id.clone(),
             session_state: self.session_state.clone(),
+            session_kind: self.session_kind.clone(),
+            dictation_finalizing: self.dictation_finalizing,
+            last_transcript_text: self.last_transcript_text.clone(),
+            last_dictation_text: self.last_dictation_text.clone(),
+            accessibility_trusted: paste::accessibility_trusted(false),
             mode: self.mode,
             mic_armed: self.mic_armed,
             auto_visual: self.auto_visual,
@@ -121,6 +139,8 @@ pub trait RuntimeHost: Send + Sync {
     fn emit_value(&self, event: &str, payload: Value);
     fn save_settings(&self, cfg: &DesktopSettings) -> Result<(), String>;
     fn connect_ws(&self, url: String) -> WsConnectFut;
+    fn copy_text(&self, text: &str) -> Result<(), String>;
+    fn deliver_dictation_text(&self, text: &str, auto_paste: bool) -> PasteOutcome;
 }
 
 struct TauriRuntimeHost(AppHandle);
@@ -140,6 +160,14 @@ impl RuntimeHost for TauriRuntimeHost {
             let (write, read) = ws_stream.split();
             Ok((Box::pin(write) as WsSink, Box::pin(read) as WsSource))
         })
+    }
+
+    fn copy_text(&self, text: &str) -> Result<(), String> {
+        paste::set_clipboard_text(text)
+    }
+
+    fn deliver_dictation_text(&self, text: &str, auto_paste: bool) -> PasteOutcome {
+        paste::copy_and_optionally_paste(text, auto_paste)
     }
 }
 
@@ -165,6 +193,12 @@ impl BackendManager {
             connected: false,
             session_id: None,
             session_state: "idle".to_string(),
+            session_kind: "session".to_string(),
+            dictation_finalizing: false,
+            dictation_finalize_gen: 0,
+            dictation_chunks: Vec::new(),
+            last_transcript_text: String::new(),
+            last_dictation_text: String::new(),
             mode: default_mode,
             mic_armed: default_armed,
             auto_visual,
@@ -365,6 +399,7 @@ impl BackendManager {
         let mut handle_to_stop: Option<Box<dyn AudioCaptureHandle>> = None;
         let mut visual_to_abort: Option<BgHandle> = None;
         let mut was_active = false;
+        let mut finalize_gen: Option<u64> = None;
 
         {
             let mut g = self.inner.lock().await;
@@ -373,8 +408,16 @@ impl BackendManager {
             }
             g.connected = false;
             g.ws_tx = None;
+            if g.dictation_finalizing {
+                finalize_gen = Some(g.dictation_finalize_gen);
+            }
             if g.session_state != "idle" {
                 was_active = true;
+                if g.session_kind == "dictation" {
+                    g.dictation_finalizing = true;
+                    g.dictation_finalize_gen += 1;
+                    finalize_gen = Some(g.dictation_finalize_gen);
+                }
                 g.session_state = "idle".to_string();
                 g.session_id = None;
                 g.started_instant = None;
@@ -392,11 +435,61 @@ impl BackendManager {
         if let Some(handle) = handle_to_stop {
             tokio::task::spawn_blocking(move || handle.stop()).await.ok();
         }
+        if let Some(fg) = finalize_gen {
+            self.finalize_dictation(fg).await;
+        }
         if was_active {
             self.host.emit_value(
                 "backend:error",
                 json!({"message": "Connection to Mac server dropped; live capture stopped."}),
             );
+        }
+        self.emit_state().await;
+    }
+
+    async fn finalize_dictation(&self, expected_gen: u64) {
+        let (joined, delivery, auto_paste) = {
+            let mut g = self.inner.lock().await;
+            if !g.dictation_finalizing || g.dictation_finalize_gen != expected_gen {
+                return;
+            }
+            g.dictation_finalizing = false;
+            g.session_kind = "session".to_string();
+            g.session_id = None;
+            let text = g.dictation_chunks.join(" ").trim().to_string();
+            g.dictation_chunks.clear();
+            if !text.is_empty() {
+                g.last_dictation_text = text.clone();
+            }
+            (
+                text,
+                g.settings.dictation_delivery,
+                g.settings.dictation_auto_paste,
+            )
+        };
+
+        if delivery == DictationDelivery::Burst {
+            let outcome = if joined.is_empty() {
+                PasteOutcome::Empty
+            } else {
+                let host = Arc::clone(&self.host);
+                let text_for_task = joined.clone();
+                tokio::task::spawn_blocking(move || {
+                    host.deliver_dictation_text(&text_for_task, auto_paste)
+                })
+                .await
+                .unwrap_or(PasteOutcome::Copied {
+                    text: joined,
+                    reason: Some("Copied to clipboard (paste task interrupted).".to_string()),
+                })
+            };
+            if let Ok(val) = serde_json::to_value(outcome) {
+                self.host.emit_value("desktop:dictation-result", val);
+            }
+        } else if joined.is_empty() {
+            if let Ok(val) = serde_json::to_value(PasteOutcome::Empty) {
+                self.host.emit_value("desktop:dictation-result", val);
+            }
         }
         self.emit_state().await;
     }
@@ -425,6 +518,7 @@ impl BackendManager {
 
                 let mut handle_to_stop: Option<Box<dyn AudioCaptureHandle>> = None;
                 let mut visual_to_abort: Option<BgHandle> = None;
+                let mut finalize_gen: Option<u64> = None;
 
                 {
                     let mut g = self.inner.lock().await;
@@ -435,12 +529,20 @@ impl BackendManager {
 
                     // Only bind client capture state if this socket owns a client session or went idle
                     if server_state == "idle" {
+                        if g.dictation_finalizing {
+                            finalize_gen = Some(g.dictation_finalize_gen);
+                        }
                         let awaiting_start_ack = g.session_state != "idle"
                             && g.session_id.is_none()
                             && g.started_instant
                                 .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
                         if g.session_state != "idle" && !awaiting_start_ack {
                             crate::diag::log("[ws] server reported idle; stopping local capture");
+                            if g.session_kind == "dictation" {
+                                g.dictation_finalizing = true;
+                                g.dictation_finalize_gen += 1;
+                                finalize_gen = Some(g.dictation_finalize_gen);
+                            }
                             g.session_state = "idle".to_string();
                             g.session_id = None;
                             g.started_instant = None;
@@ -469,12 +571,72 @@ impl BackendManager {
                 if let Some(h) = handle_to_stop {
                     tokio::task::spawn_blocking(move || h.stop()).await.ok();
                 }
+                if let Some(fg) = finalize_gen {
+                    self.finalize_dictation(fg).await;
+                }
 
                 self.host.emit_value("backend:state", payload);
                 self.emit_state().await;
             }
             "segment" => {
-                self.host.emit_value("backend:segment", payload);
+                let seg_text = payload
+                    .get("segment")
+                    .and_then(|s| s.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+
+                let (is_dictation_seg, stream_deliver): (bool, Option<(String, bool)>) = {
+                    let mut g = self.inner.lock().await;
+                    let is_dict = g.session_kind == "dictation"
+                        && (g.session_state != "idle" || g.dictation_finalizing);
+                    let deliver = if !seg_text.is_empty() {
+                        g.last_transcript_text = seg_text.clone();
+                        if is_dict {
+                            let is_continuation = !g.dictation_chunks.is_empty();
+                            g.dictation_chunks.push(seg_text.clone());
+                            g.last_dictation_text = g.dictation_chunks.join(" ");
+                            if g.settings.dictation_delivery == DictationDelivery::Streaming {
+                                let starts_with_punct = matches!(
+                                    seg_text.chars().next(),
+                                    Some(',' | '.' | '!' | '?' | ';' | ':' | ')' | ']')
+                                );
+                                let formatted = if is_continuation && !starts_with_punct {
+                                    format!(" {seg_text}")
+                                } else {
+                                    seg_text
+                                };
+                                Some((formatted, g.settings.dictation_auto_paste))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    (is_dict, deliver)
+                };
+
+                if !is_dictation_seg {
+                    self.host.emit_value("backend:segment", payload);
+                }
+                if let Some((chunk_text, auto_paste)) = stream_deliver {
+                    let host = Arc::clone(&self.host);
+                    let outcome = tokio::task::spawn_blocking(move || {
+                        host.deliver_dictation_text(&chunk_text, auto_paste)
+                    })
+                    .await
+                    .ok();
+                    if let Some(res) = outcome {
+                        if let Ok(val) = serde_json::to_value(res) {
+                            self.host.emit_value("desktop:dictation-result", val);
+                        }
+                    }
+                }
+                self.emit_state().await;
             }
             "frame" => {
                 {
@@ -630,7 +792,7 @@ impl BackendManager {
     }
 
     pub async fn start_session(&self, session_name: Option<String>) -> Result<DesktopRuntimeState, String> {
-        let (ws_tx, settings, mic_armed, auto_visual, already_active) = {
+        let (ws_tx, settings, mic_armed, auto_visual, already_active, dictating) = {
             let g = self.inner.lock().await;
             (
                 g.ws_tx.clone(),
@@ -638,9 +800,13 @@ impl BackendManager {
                 g.mic_armed,
                 g.auto_visual,
                 g.session_state != "idle",
+                g.dictation_finalizing || (g.session_kind == "dictation" && g.session_state != "idle"),
             )
         };
 
+        if dictating {
+            return Err("Finish the active dictation before starting a meeting session.".to_string());
+        }
         if already_active {
             return Ok(self.snapshot().await);
         }
@@ -684,6 +850,9 @@ impl BackendManager {
             let mut g = self.inner.lock().await;
             g.audio_handle = Some(capture_handle);
             g.session_state = "recording".to_string();
+            g.session_kind = "session".to_string();
+            g.dictation_finalizing = false;
+            g.dictation_chunks.clear();
             g.frame_count = 0;
             g.started_instant = Some(Instant::now());
             g.paused_started = None;
@@ -718,10 +887,18 @@ impl BackendManager {
     }
 
     pub async fn stop_session(&self) -> Result<DesktopRuntimeState, String> {
+        let is_dictation = {
+            let g = self.inner.lock().await;
+            g.session_kind == "dictation"
+        };
+        if is_dictation {
+            return self.stop_dictation().await;
+        }
         let (handle, visual_task, was_active) = {
             let mut g = self.inner.lock().await;
             let active = g.session_state != "idle" || g.audio_handle.is_some();
             g.session_state = "idle".to_string();
+            g.session_kind = "session".to_string();
             g.session_id = None;
             g.started_instant = None;
             g.paused_started = None;
@@ -740,6 +917,202 @@ impl BackendManager {
         }
         self.emit_state().await;
         Ok(self.snapshot().await)
+    }
+
+    pub async fn start_dictation(&self) -> Result<DesktopRuntimeState, String> {
+        let (ws_tx, settings, session_state, session_kind, finalizing) = {
+            let g = self.inner.lock().await;
+            (
+                g.ws_tx.clone(),
+                g.settings.clone(),
+                g.session_state.clone(),
+                g.session_kind.clone(),
+                g.dictation_finalizing,
+            )
+        };
+
+        if finalizing {
+            return Ok(self.snapshot().await);
+        }
+        if session_state != "idle" {
+            if session_kind == "dictation" {
+                return Ok(self.snapshot().await);
+            }
+            return Err("Stop the active meeting/system session before starting dictation.".to_string());
+        }
+        let Some(ws_tx) = ws_tx else {
+            return Err(format!(
+                "Cannot dictate: not connected to server ({}).",
+                settings.server_url
+            ));
+        };
+
+        let host_for_meter = Arc::clone(&self.host);
+        let host_for_err = Arc::clone(&self.host);
+        let tx_for_audio = ws_tx.clone();
+        crate::diag::log("[server] start_dictation spawning mic-only capture");
+
+        let capture_handle = tokio::task::spawn_blocking(move || {
+            audio::start_mic_only_capture(
+                settings.mic_device_name.clone(),
+                settings.mic_vad_enabled,
+                settings.mic_vad_threshold,
+                Box::new(move |pcm16| {
+                    let _ = tx_for_audio.try_send(WsMsg::Binary(pcm16.into()));
+                }),
+                Box::new(move |meter| {
+                    if let Ok(val) = serde_json::to_value(meter) {
+                        host_for_meter.emit_value("desktop:meter", val);
+                    }
+                }),
+                Box::new(move |err| {
+                    host_for_err.emit_value("backend:error", json!({ "message": err }));
+                }),
+            )
+        })
+        .await
+        .map_err(|e| format!("Dictation audio task panic: {e}"))??;
+
+        {
+            let mut g = self.inner.lock().await;
+            g.audio_handle = Some(capture_handle);
+            g.session_state = "recording".to_string();
+            g.session_kind = "dictation".to_string();
+            g.dictation_finalizing = false;
+            g.dictation_chunks.clear();
+            g.frame_count = 0;
+            g.started_instant = Some(Instant::now());
+            g.paused_started = None;
+            g.paused_total = Duration::ZERO;
+            g.last_error = None;
+        }
+
+        if let Err(err) = self
+            .send_ws_json(json!({
+                "action": "start",
+                "mode": "client",
+                "source": "mic",
+                "client_label": "Dictation",
+                "client_id": settings.client_id,
+                "name": "Dictation",
+                "ephemeral": true,
+                "vad": {
+                    "energy_threshold": settings.mic_vad_threshold,
+                    "silence_gap_sec": 0.6,
+                    "min_speech_sec": 0.25,
+                    "max_chunk_sec": 20.0
+                },
+                "visual": {
+                    "mode": settings.visual_mode,
+                    "recording": false
+                }
+            }))
+            .await
+        {
+            self.stop_dictation().await.ok();
+            return Err(err);
+        }
+
+        self.emit_state().await;
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn stop_dictation(&self) -> Result<DesktopRuntimeState, String> {
+        let (handle, finalize_gen) = {
+            let mut g = self.inner.lock().await;
+            if g.session_kind != "dictation" && !g.dictation_finalizing {
+                return Ok(g.snapshot());
+            }
+            if g.session_state == "idle" && g.audio_handle.is_none() {
+                return Ok(g.snapshot());
+            }
+            g.session_state = "idle".to_string();
+            g.started_instant = None;
+            g.paused_started = None;
+            g.paused_total = Duration::ZERO;
+            g.dictation_finalizing = true;
+            g.dictation_finalize_gen += 1;
+            (g.audio_handle.take(), g.dictation_finalize_gen)
+        };
+
+        if let Some(h) = handle {
+            tokio::task::spawn_blocking(move || h.stop()).await.ok();
+        }
+        if self.send_ws_json(json!({ "action": "stop" })).await.is_err() {
+            self.finalize_dictation(finalize_gen).await;
+            return Ok(self.snapshot().await);
+        }
+
+        // Safety fallback in case the server does not send an idle state ack.
+        let mgr = self.clone();
+        spawn_bg(async move {
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            mgr.finalize_dictation(finalize_gen).await;
+        });
+
+        self.emit_state().await;
+        Ok(self.snapshot().await)
+    }
+
+    pub async fn toggle_dictation(&self) -> Result<DesktopRuntimeState, String> {
+        let (state, kind, finalizing) = {
+            let g = self.inner.lock().await;
+            (
+                g.session_state.clone(),
+                g.session_kind.clone(),
+                g.dictation_finalizing,
+            )
+        };
+        if finalizing {
+            return Ok(self.snapshot().await);
+        }
+        if state == "idle" {
+            self.start_dictation().await
+        } else if kind == "dictation" {
+            self.stop_dictation().await
+        } else {
+            Err("Stop the active meeting/system session before starting dictation.".to_string())
+        }
+    }
+
+    pub async fn quick_copy_latest(&self) -> Result<String, String> {
+        let text = {
+            let g = self.inner.lock().await;
+            if !g.last_transcript_text.trim().is_empty() {
+                g.last_transcript_text.trim().to_string()
+            } else {
+                g.last_dictation_text.trim().to_string()
+            }
+        };
+        if text.is_empty() {
+            return Err("No transcript text yet to copy.".to_string());
+        }
+        let host = Arc::clone(&self.host);
+        let text_for_copy = text.clone();
+        tokio::task::spawn_blocking(move || host.copy_text(&text_for_copy))
+            .await
+            .map_err(|e| format!("Clipboard task panic: {e}"))??;
+
+        let outcome = PasteOutcome::Copied {
+            text: text.clone(),
+            reason: None,
+        };
+        if let Ok(val) = serde_json::to_value(outcome) {
+            self.host.emit_value("desktop:dictation-result", val);
+        }
+        Ok(text)
+    }
+
+    pub async fn dictation_hotkey_behavior(&self) -> MicGateBehavior {
+        self.inner.lock().await.settings.dictation_hotkey_behavior
+    }
+
+    pub async fn follow_config(&self) -> (OverlayFollowMode, OverlayFollowAnchor) {
+        let g = self.inner.lock().await;
+        (
+            g.settings.overlay_follow_mode,
+            g.settings.overlay_follow_anchor,
+        )
     }
 
     pub async fn toggle_start_stop(&self) -> Result<DesktopRuntimeState, String> {
@@ -978,6 +1351,8 @@ mod tests {
         events: StdMutex<Vec<(String, Value)>>,
         servers: StdMutex<HashMap<String, MockServerCounts>>,
         saved_settings: StdMutex<Vec<DesktopSettings>>,
+        copied: StdMutex<Vec<String>>,
+        delivered: StdMutex<Vec<(String, bool)>>,
     }
 
     impl FakeHost {
@@ -986,6 +1361,8 @@ mod tests {
                 events: StdMutex::new(Vec::new()),
                 servers: StdMutex::new(HashMap::new()),
                 saved_settings: StdMutex::new(Vec::new()),
+                copied: StdMutex::new(Vec::new()),
+                delivered: StdMutex::new(Vec::new()),
             })
         }
 
@@ -1082,6 +1459,28 @@ mod tests {
                 let (w, r) = client_ws.split();
                 Ok((Box::pin(w) as WsSink, Box::pin(r) as WsSource))
             })
+        }
+
+        fn copy_text(&self, text: &str) -> Result<(), String> {
+            self.copied.lock().unwrap().push(text.to_string());
+            Ok(())
+        }
+
+        fn deliver_dictation_text(&self, text: &str, auto_paste: bool) -> PasteOutcome {
+            self.delivered
+                .lock()
+                .unwrap()
+                .push((text.to_string(), auto_paste));
+            if auto_paste {
+                PasteOutcome::Pasted {
+                    text: text.to_string(),
+                }
+            } else {
+                PasteOutcome::Copied {
+                    text: text.to_string(),
+                    reason: None,
+                }
+            }
         }
     }
 
@@ -1269,6 +1668,111 @@ mod tests {
         assert_eq!(
             host.saved_settings.lock().unwrap().last().unwrap().overlay_position,
             Some(pos)
+        );
+    }
+
+    #[tokio::test]
+    async fn dictation_burst_accumulates_chunks_and_delivers_on_idle_flush() {
+        let (mgr, host) = test_manager("http://127.0.0.1:8765");
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_kind = "dictation".to_string();
+            g.session_state = "recording".to_string();
+            g.dictation_finalizing = false;
+            g.settings.dictation_delivery = DictationDelivery::Burst;
+            g.settings.dictation_auto_paste = true;
+        }
+
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": "Hello world" } }).to_string(),
+        )
+        .await;
+        // Must not paste mid-dictation in burst mode
+        assert!(host.delivered.lock().unwrap().is_empty());
+
+        // Simulate stop_dictation transitioning to finalizing, then server flushing final chunk
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_state = "idle".to_string();
+            g.dictation_finalizing = true;
+            g.dictation_finalize_gen = 1;
+        }
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": "from dictation." } }).to_string(),
+        )
+        .await;
+        assert!(host.delivered.lock().unwrap().is_empty());
+
+        // Server signals flush complete via idle state
+        mgr.handle_server_json(&json!({ "type": "state", "state": "idle" }).to_string())
+            .await;
+
+        let delivered = host.delivered.lock().unwrap().clone();
+        assert_eq!(
+            delivered,
+            vec![("Hello world from dictation.".to_string(), true)]
+        );
+        let snap = mgr.snapshot().await;
+        assert!(!snap.dictation_finalizing);
+        assert_eq!(snap.session_kind, "session");
+        assert_eq!(snap.last_dictation_text, "Hello world from dictation.");
+    }
+
+    #[tokio::test]
+    async fn dictation_streaming_delivers_each_chunk_immediately() {
+        let (mgr, host) = test_manager("http://127.0.0.1:8765");
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_kind = "dictation".to_string();
+            g.session_state = "recording".to_string();
+            g.settings.dictation_delivery = DictationDelivery::Streaming;
+            g.settings.dictation_auto_paste = false;
+        }
+
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": "First phrase." } }).to_string(),
+        )
+        .await;
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": "Second phrase." } }).to_string(),
+        )
+        .await;
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": ", continued." } }).to_string(),
+        )
+        .await;
+
+        let delivered = host.delivered.lock().unwrap().clone();
+        assert_eq!(
+            delivered,
+            vec![
+                ("First phrase.".to_string(), false),
+                (" Second phrase.".to_string(), false),
+                (", continued.".to_string(), false),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn quick_copy_copies_latest_meeting_segment_and_dictation_guards_active_meeting() {
+        let (mgr, host) = test_manager("http://127.0.0.1:8765");
+        {
+            let mut g = mgr.inner.lock().await;
+            g.session_kind = "session".to_string();
+            g.session_state = "recording".to_string();
+        }
+        assert!(mgr.start_dictation().await.is_err());
+
+        mgr.handle_server_json(
+            &json!({ "type": "segment", "segment": { "text": "Action item: ship f2." } })
+                .to_string(),
+        )
+        .await;
+        let copied = mgr.quick_copy_latest().await.unwrap();
+        assert_eq!(copied, "Action item: ship f2.");
+        assert_eq!(
+            host.copied.lock().unwrap().clone(),
+            vec!["Action item: ship f2.".to_string()]
         );
     }
 }

@@ -60,11 +60,64 @@ impl Default for VisualTarget {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DictationDelivery {
+    Burst,
+    Streaming,
+}
+
+impl Default for DictationDelivery {
+    fn default() -> Self {
+        Self::Burst
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayFollowMode {
+    Fixed,
+    Display,
+    Window,
+}
+
+impl Default for OverlayFollowMode {
+    fn default() -> Self {
+        Self::Fixed
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OverlayFollowAnchor {
+    TopRight,
+    TopCenter,
+    BottomCenter,
+    BottomRight,
+}
+
+impl Default for OverlayFollowAnchor {
+    fn default() -> Self {
+        Self::BottomCenter
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_dictate_shortcut() -> String {
+    "Alt+Shift+D".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ShortcutSettings {
     pub start_stop: String,
     pub grab_frame: String,
     pub mic_gate: String,
+    #[serde(default = "default_dictate_shortcut")]
+    pub dictate: String,
 }
 
 impl Default for ShortcutSettings {
@@ -73,6 +126,7 @@ impl Default for ShortcutSettings {
             start_stop: "Alt+Shift+S".to_string(),
             grab_frame: "Alt+Shift+G".to_string(),
             mic_gate: "Alt+Shift+M".to_string(),
+            dictate: default_dictate_shortcut(),
         }
     }
 }
@@ -149,6 +203,46 @@ pub fn clamp_overlay_position(
     })
 }
 
+/// Compute the overlay position anchored to a target rect (active window or display)
+/// and clamped within the containing screen's visible frame (top-left CG coordinates).
+/// Returns `None` for degenerate/tiny helper windows (< 200x120).
+#[allow(dead_code)]
+pub fn compute_follow_position(
+    target: MonitorBounds,
+    visible: MonitorBounds,
+    win_w: i32,
+    win_h: i32,
+    anchor: OverlayFollowAnchor,
+    margin: i32,
+) -> Option<WindowPosition> {
+    if target.width < 200 || target.height < 120 || visible.width <= 0 || visible.height <= 0 {
+        return None;
+    }
+    let w = win_w.max(1);
+    let h = win_h.max(1);
+    let m = margin.max(0);
+
+    let (raw_x, raw_y) = match anchor {
+        OverlayFollowAnchor::TopRight => (target.x + target.width - w - m, target.y + m),
+        OverlayFollowAnchor::TopCenter => (target.x + (target.width - w) / 2, target.y + m),
+        OverlayFollowAnchor::BottomCenter => (
+            target.x + (target.width - w) / 2,
+            target.y + target.height - h - m,
+        ),
+        OverlayFollowAnchor::BottomRight => (
+            target.x + target.width - w - m,
+            target.y + target.height - h - m,
+        ),
+    };
+
+    let max_x = visible.x + (visible.width - w).max(0);
+    let max_y = visible.y + (visible.height - h).max(0);
+    Some(WindowPosition {
+        x: raw_x.clamp(visible.x, max_x),
+        y: raw_y.clamp(visible.y, max_y),
+    })
+}
+
 fn default_accent_color() -> String {
     "mint".to_string()
 }
@@ -206,6 +300,16 @@ pub struct DesktopSettings {
     pub accent_color: String,
     #[serde(default)]
     pub overlay_position: Option<WindowPosition>,
+    #[serde(default = "default_true")]
+    pub dictation_auto_paste: bool,
+    #[serde(default)]
+    pub dictation_delivery: DictationDelivery,
+    #[serde(default)]
+    pub dictation_hotkey_behavior: MicGateBehavior,
+    #[serde(default)]
+    pub overlay_follow_mode: OverlayFollowMode,
+    #[serde(default)]
+    pub overlay_follow_anchor: OverlayFollowAnchor,
     pub shortcuts: ShortcutSettings,
 }
 
@@ -229,6 +333,11 @@ impl Default for DesktopSettings {
             mic_vad_threshold: 0.012,
             accent_color: default_accent_color(),
             overlay_position: None,
+            dictation_auto_paste: true,
+            dictation_delivery: DictationDelivery::Burst,
+            dictation_hotkey_behavior: MicGateBehavior::Toggle,
+            overlay_follow_mode: OverlayFollowMode::Fixed,
+            overlay_follow_anchor: OverlayFollowAnchor::BottomCenter,
             shortcuts: ShortcutSettings::default(),
         }
     }
@@ -288,9 +397,84 @@ pub fn save_settings(app: &AppHandle, cfg: &DesktopSettings) -> Result<(), Strin
 #[cfg(test)]
 mod tests {
     use super::{
-        clamp_overlay_position, is_valid_window_position, DesktopSettings, MonitorBounds,
+        clamp_overlay_position, compute_follow_position, is_valid_window_position, DesktopSettings,
+        DictationDelivery, MicGateBehavior, MonitorBounds, OverlayFollowAnchor, OverlayFollowMode,
         WindowPosition,
     };
+
+    #[test]
+    fn settings_deserialize_legacy_json_with_f2_and_follow_defaults() {
+        let json = r#"{"server_url":"http://127.0.0.1:8765","shortcuts":{"start_stop":"Alt+Shift+S","grab_frame":"Alt+Shift+G","mic_gate":"Alt+Shift+M"}}"#;
+        let parsed: DesktopSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.overlay_position, None);
+        assert!(parsed.dictation_auto_paste);
+        assert_eq!(parsed.dictation_delivery, DictationDelivery::Burst);
+        assert_eq!(parsed.dictation_hotkey_behavior, MicGateBehavior::Toggle);
+        assert_eq!(parsed.overlay_follow_mode, OverlayFollowMode::Fixed);
+        assert_eq!(parsed.overlay_follow_anchor, OverlayFollowAnchor::BottomCenter);
+        assert_eq!(parsed.shortcuts.dictate, "Alt+Shift+D");
+    }
+
+    #[test]
+    fn compute_follow_position_anchors_and_clamps() {
+        let visible = MonitorBounds {
+            x: 0,
+            y: 25,
+            width: 1440,
+            height: 875,
+        };
+        let win = MonitorBounds {
+            x: 200,
+            y: 100,
+            width: 800,
+            height: 600,
+        };
+        assert_eq!(
+            compute_follow_position(win, visible, 236, 46, OverlayFollowAnchor::BottomCenter, 16),
+            Some(WindowPosition { x: 482, y: 638 })
+        );
+        assert_eq!(
+            compute_follow_position(win, visible, 236, 46, OverlayFollowAnchor::TopRight, 16),
+            Some(WindowPosition { x: 748, y: 116 })
+        );
+
+        // Tiny tooltip / popup window is ignored
+        let tiny = MonitorBounds {
+            x: 100,
+            y: 100,
+            width: 120,
+            height: 40,
+        };
+        assert_eq!(
+            compute_follow_position(tiny, visible, 236, 46, OverlayFollowAnchor::BottomCenter, 16),
+            None
+        );
+
+        // Window extending off-screen left/bottom clamps safely inside visible frame
+        let left_screen = MonitorBounds {
+            x: -1920,
+            y: 0,
+            width: 1920,
+            height: 1055,
+        };
+        let off_win = MonitorBounds {
+            x: -2000,
+            y: 900,
+            width: 500,
+            height: 400,
+        };
+        assert_eq!(
+            compute_follow_position(
+                off_win,
+                left_screen,
+                236,
+                46,
+                OverlayFollowAnchor::BottomCenter,
+                16
+            ),
+            Some(WindowPosition { x: -1868, y: 1009 })
+        );
+    }
 
     #[test]
     fn settings_deserialize_without_overlay_position_defaults_to_none() {

@@ -1,6 +1,10 @@
 export type CaptureMode = "meeting" | "system";
 export type MicGateBehavior = "toggle" | "hold";
 export type SessionState = "idle" | "recording" | "paused";
+export type SessionKind = "session" | "dictation";
+export type DictationDelivery = "burst" | "streaming";
+export type OverlayFollowMode = "fixed" | "display" | "window";
+export type OverlayFollowAnchor = "top_right" | "top_center" | "bottom_center" | "bottom_right";
 
 export interface ServerProfile {
   name: string;
@@ -24,6 +28,7 @@ export interface ShortcutSettings {
   start_stop: string;
   grab_frame: string;
   mic_gate: string;
+  dictate: string;
 }
 
 export interface DesktopSettings {
@@ -41,6 +46,11 @@ export interface DesktopSettings {
   mic_vad_threshold: number;
   accent_color?: string;
   overlay_position?: { x: number; y: number } | null;
+  dictation_auto_paste?: boolean;
+  dictation_delivery?: DictationDelivery;
+  dictation_hotkey_behavior?: MicGateBehavior;
+  overlay_follow_mode?: OverlayFollowMode;
+  overlay_follow_anchor?: OverlayFollowAnchor;
   shortcuts: ShortcutSettings;
 }
 
@@ -52,6 +62,11 @@ export interface DesktopRuntimeState {
   server_url: string;
   session_id: string | null;
   session_state: SessionState;
+  session_kind?: SessionKind;
+  dictation_finalizing?: boolean;
+  last_transcript_text?: string;
+  last_dictation_text?: string;
+  accessibility_trusted?: boolean | null;
   mode: CaptureMode;
   mic_armed: boolean;
   auto_visual: boolean;
@@ -59,6 +74,12 @@ export interface DesktopRuntimeState {
   elapsed_ms: number;
   last_error: string | null;
   settings: DesktopSettings;
+}
+
+export interface DictationResultPayload {
+  action: "pasted" | "copied" | "empty";
+  text: string;
+  reason?: string | null;
 }
 
 export interface LocalMeterPayload {

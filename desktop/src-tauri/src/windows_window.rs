@@ -79,6 +79,9 @@ mod imp {
         // Walk upward in Z-order (GW_HWNDPREV moves toward the top of the Z-stack).
         // If a visible Windows taskbar sits ahead of the overlay AND overlaps it,
         // clicking the taskbar pushed Shell_TrayWnd in front of our HUD.
+        // Note: while the Start menu is open, Windows elevates Start/Shell_TrayWnd into
+        // ZBID_IMMERSIVE_MOGO, above ZBID_DESKTOP where unsigned HWND_TOPMOST windows live;
+        // SetWindowPos can only restore Z-order once Start closes.
         let mut cur = unsafe { GetWindow(hwnd, GW_HWNDPREV) };
         let mut steps = 0usize;
         while let Ok(prev) = cur {

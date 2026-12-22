@@ -16,7 +16,7 @@
         "label": "overlay",
         "title": "Local Transcribe HUD",
         "url": "overlay.html",
-        "width": 176,
+        "width": 236,
         "height": 46,
         "decorations": false,
         "transparent": true,
