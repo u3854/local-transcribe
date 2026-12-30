@@ -7,6 +7,7 @@ import type {
   DictationDelivery,
   InputDeviceInfo,
   LlmEndpointConfig,
+  LlmModelProfile,
   OverlayFollowAnchor,
   OverlayFollowMode,
   ServerStatus,
@@ -68,6 +69,8 @@ export default function SettingsModal({
   const [llmLoaded, setLlmLoaded] = useState(false);
   const [llmBaseUrl, setLlmBaseUrl] = useState("");
   const [llmModel, setLlmModel] = useState("");
+  const [llmProfile, setLlmProfile] = useState("gemma4");
+  const [llmProfiles, setLlmProfiles] = useState<LlmModelProfile[]>([]);
   const [llmVisionUrl, setLlmVisionUrl] = useState("");
   const [llmVisionModel, setLlmVisionModel] = useState("");
   const [llmApiKey, setLlmApiKey] = useState("");
@@ -134,6 +137,8 @@ export default function SettingsModal({
       const cfg: LlmEndpointConfig = await serverApi.getLlmConfig(serverUrl);
       setLlmBaseUrl(cfg.base_url);
       setLlmModel(cfg.model);
+      setLlmProfile(cfg.profile || "gemma4");
+      setLlmProfiles(cfg.profiles ?? []);
       setLlmVisionUrl(cfg.vision_base_url);
       setLlmVisionModel(cfg.vision_model);
       setLlmHasKey(cfg.has_api_key);
@@ -214,6 +219,7 @@ export default function SettingsModal({
     const payload: {
       base_url: string;
       model: string;
+      profile?: string;
       vision_base_url?: string;
       vision_model?: string;
       api_key?: string;
@@ -221,6 +227,7 @@ export default function SettingsModal({
     } = {
       base_url: trimmedBase,
       model: llmModel.trim() || "local-model",
+      profile: llmProfile,
       vision_base_url: llmVisionUrl.trim(),
       vision_model: llmVisionModel.trim(),
       clear_api_key: llmClearKey,
@@ -231,6 +238,8 @@ export default function SettingsModal({
     const res = await serverApi.updateLlmConfig(targetServerUrl, payload);
     setLlmBaseUrl(res.config.base_url);
     setLlmModel(res.config.model);
+    setLlmProfile(res.config.profile || "gemma4");
+    setLlmProfiles(res.config.profiles ?? []);
     setLlmVisionUrl(res.config.vision_base_url);
     setLlmVisionModel(res.config.vision_model);
     setLlmHasKey(res.config.has_api_key);
@@ -249,8 +258,11 @@ export default function SettingsModal({
       if (res.health.reachable) {
         const modelName =
           res.health.available_models?.[0] || res.health.configured_model || "connected";
+        const ctxNote = res.health.server_props?.n_ctx
+          ? ` · n_ctx=${res.health.server_props.n_ctx}`
+          : "";
         setLlmTestOk(true);
-        setLlmTestMsg(`Connected to ${res.health.base_url} (${modelName})`);
+        setLlmTestMsg(`Connected to ${res.health.base_url} (${modelName}${ctxNote})`);
       } else {
         setLlmTestOk(false);
         setLlmTestMsg(res.health.error || `Saved, but ${res.health.base_url} is unreachable`);
@@ -483,6 +495,49 @@ export default function SettingsModal({
               </p>
             ) : (
               <>
+                <div>
+                  <label className="block text-zinc-400 mb-1">Model Profile (Sampler + Strategy)</label>
+                  <select
+                    value={llmProfile}
+                    onChange={(e) => {
+                      setLlmProfile(e.target.value);
+                      setLlmDirty(true);
+                    }}
+                    className="w-full h-8 px-2.5 rounded-lg bg-black/35 border border-white/10 text-zinc-100 focus:outline-none"
+                  >
+                    {(llmProfiles.length > 0
+                      ? llmProfiles
+                      : [
+                          {
+                            id: "gemma4",
+                            label: "Gemma 4 / General VLM",
+                            description: "Multimodal notes + scene-grounded JSON batch translation.",
+                            context_tokens: 16384,
+                            supports_vision: true,
+                            supports_notes: true,
+                            translate_strategy: "scene_grounded",
+                          } as LlmModelProfile,
+                        ]
+                    ).map((p) => (
+                      <option key={p.id} value={p.id} className="bg-[#141821]">
+                        {p.label}
+                      </option>
+                    ))}
+                  </select>
+                  {(() => {
+                    const active = llmProfiles.find((p) => p.id === llmProfile);
+                    if (!active) return null;
+                    return (
+                      <p className="text-[11px] text-zinc-400 mt-1">
+                        {active.description} (
+                        {active.supports_vision ? "Vision" : "Text-only"} · ctx{" "}
+                        {active.context_tokens} ·{" "}
+                        {active.supports_notes ? "Notes enabled" : "Translate only"})
+                      </p>
+                    );
+                  })()}
+                </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block text-zinc-400 mb-1">LLM Base URL (Wi-Fi or localhost)</label>

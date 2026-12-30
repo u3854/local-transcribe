@@ -135,6 +135,7 @@ export const serverApi = {
     payload: {
       base_url: string;
       model: string;
+      profile?: string;
       vision_base_url?: string;
       vision_model?: string;
       api_key?: string;
@@ -215,7 +216,9 @@ export const serverApi = {
     payload: {
       target_language: string;
       glossary: string;
-      use_visual_context: boolean;
+      background_context?: string;
+      strategy?: string;
+      include_visuals: boolean;
       bilingual: boolean;
     }
   ) =>

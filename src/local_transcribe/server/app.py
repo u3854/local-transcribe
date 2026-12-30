@@ -42,6 +42,7 @@ from local_transcribe.config import (
 from local_transcribe.llm.client import OpenAICompatClient
 from local_transcribe.llm.jobs import LlmJobManager
 from local_transcribe.llm.notes import NOTE_PRESETS
+from local_transcribe.llm.profiles import list_profiles, resolve_profile
 from local_transcribe.storage.cache import (
     CacheManager,
     ClearScope,
@@ -106,6 +107,8 @@ class SrtTranslateRequest(BaseModel):
     include_visuals: bool = True
     bilingual: bool = False
     glossary: str = ""
+    background_context: str = ""
+    strategy: str | None = None
     batch_size: int | None = None
     reasoning_effort: str | None = None
     cooldown_every_n: int | None = None
@@ -115,6 +118,7 @@ class SrtTranslateRequest(BaseModel):
 class LlmConfigUpdateRequest(BaseModel):
     base_url: str
     model: str = "local-model"
+    profile: str | None = None
     vision_base_url: str = ""
     vision_model: str = ""
     api_key: str | None = None
@@ -1659,14 +1663,24 @@ def create_app(
     async def get_llm_status():
         cur: Settings = app.state.settings
         health = await asyncio.to_thread(resolved_llm_client.check_health)
+        server_props = (
+            await asyncio.to_thread(resolved_llm_client.get_server_props)
+            if health.get("reachable")
+            else None
+        )
+        active_profile = resolve_profile(cur.llm_profile, cur.cache_dir)
+        all_profiles = list_profiles(cur.cache_dir)
         return {
             **health,
+            "profile": active_profile.to_dict(),
+            "profiles": [p.to_dict() for p in all_profiles],
+            "server_props": server_props,
             "vision_base_url": cur.llm_vision_base_url,
             "vision_model": cur.llm_vision_model,
             "has_api_key": bool(cur.llm_api_key.strip()),
-            "context_tokens": cur.llm_context_tokens,
-            "reserved_output_tokens": cur.llm_reserved_output_tokens,
-            "enable_vision": cur.llm_enable_vision,
+            "context_tokens": active_profile.context_tokens,
+            "reserved_output_tokens": active_profile.max_output_tokens,
+            "enable_vision": cur.llm_enable_vision and active_profile.supports_vision,
             "notes_reasoning_effort": cur.llm_notes_reasoning_effort,
             "translate_reasoning_effort": cur.llm_translate_reasoning_effort,
             "presets": [
@@ -1678,9 +1692,13 @@ def create_app(
     @app.get("/api/llm/config")
     async def get_llm_config():
         cur: Settings = app.state.settings
+        active_profile = resolve_profile(cur.llm_profile, cur.cache_dir)
+        all_profiles = list_profiles(cur.cache_dir)
         return {
             "base_url": cur.llm_base_url,
             "model": cur.llm_model,
+            "profile": active_profile.id,
+            "profiles": [p.to_dict() for p in all_profiles],
             "vision_base_url": cur.llm_vision_base_url,
             "vision_model": cur.llm_vision_model,
             "has_api_key": bool(cur.llm_api_key.strip()),
@@ -1700,6 +1718,11 @@ def create_app(
         vision_base_url = normalize_llm_base_url(req.vision_base_url)
         cur: Settings = app.state.settings
         next_model = req.model.strip() or "local-model"
+        next_profile_id = (
+            resolve_profile(req.profile, cur.cache_dir).id
+            if req.profile is not None and req.profile.strip()
+            else cur.llm_profile
+        )
         next_vision_model = req.vision_model.strip()
         if req.clear_api_key:
             next_api_key = ""
@@ -1715,6 +1738,7 @@ def create_app(
             cur,
             llm_base_url=base_url,
             llm_model=next_model,
+            llm_profile=next_profile_id,
             llm_vision_base_url=vision_base_url,
             llm_vision_model=next_vision_model,
             llm_api_key=next_api_key,
@@ -1729,6 +1753,7 @@ def create_app(
             {
                 "llm_base_url": next_cfg.llm_base_url,
                 "llm_model": next_cfg.llm_model,
+                "llm_profile": next_cfg.llm_profile,
                 "llm_vision_base_url": next_cfg.llm_vision_base_url,
                 "llm_vision_model": next_cfg.llm_vision_model,
                 "llm_api_key": next_cfg.llm_api_key,
@@ -1736,15 +1761,28 @@ def create_app(
         )
 
         health = await asyncio.to_thread(resolved_llm_client.check_health)
+        server_props = (
+            await asyncio.to_thread(resolved_llm_client.get_server_props)
+            if health.get("reachable")
+            else None
+        )
+        active_profile = resolve_profile(next_cfg.llm_profile, next_cfg.cache_dir)
+        all_profiles = list_profiles(next_cfg.cache_dir)
         return {
             "config": {
                 "base_url": next_cfg.llm_base_url,
                 "model": next_cfg.llm_model,
+                "profile": active_profile.id,
+                "profiles": [p.to_dict() for p in all_profiles],
                 "vision_base_url": next_cfg.llm_vision_base_url,
                 "vision_model": next_cfg.llm_vision_model,
                 "has_api_key": bool(next_cfg.llm_api_key.strip()),
             },
-            "health": health,
+            "health": {
+                **health,
+                "profile": active_profile.to_dict(),
+                "server_props": server_props,
+            },
         }
 
     @app.post("/api/server/lan-config")
@@ -1886,6 +1924,8 @@ def create_app(
                 include_visuals=req.include_visuals,
                 bilingual=req.bilingual,
                 glossary=req.glossary,
+                background_context=req.background_context,
+                strategy=req.strategy,
                 batch_size=req.batch_size,
                 reasoning_effort=req.reasoning_effort,
                 cooldown_every_n=req.cooldown_every_n,

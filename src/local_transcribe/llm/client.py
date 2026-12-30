@@ -16,6 +16,7 @@ import httpx
 from PIL import Image, ImageOps
 
 from local_transcribe.config import Settings
+from local_transcribe.llm.profiles import DEFAULT_PROFILE_ID, ModelProfile, resolve_profile
 
 _THINK_BLOCK_RE = re.compile(
     r"<(?:think|thought|\|thought\|)>.*?<(?:\/(?:think|thought)|\|\/?thought\|)>",
@@ -174,11 +175,15 @@ class LlmTraceRecorder:
         kind: str,
         target_id: str,
         model_id: str = "",
+        profile_id: str = "",
+        strategy: str = "",
         record_prompts: bool = True,
     ) -> None:
         self.kind = kind
         self.target_id = target_id
         self.model_id = model_id
+        self.profile_id = profile_id
+        self.strategy = strategy
         self.record_prompts = record_prompts
         self.created_at = datetime.now().isoformat(timespec="seconds")
         self._t0 = time.perf_counter()
@@ -322,6 +327,8 @@ class LlmTraceRecorder:
             "kind": self.kind,
             "target_id": self.target_id,
             "model_id": self.model_id,
+            "profile_id": self.profile_id,
+            "strategy": self.strategy,
             "created_at": self.created_at,
             "summary": self.summary(),
             "cooldowns": cooldowns,
@@ -416,6 +423,32 @@ class OpenAICompatClient:
                 "error": str(exc),
             }
 
+    def active_profile(self) -> ModelProfile:
+        """Return the active `ModelProfile` resolved from settings & custom overrides."""
+        return resolve_profile(self.settings.llm_profile, self.settings.cache_dir)
+
+    def get_server_props(self, *, use_vision: bool = False) -> dict[str, Any] | None:
+        """Best-effort probe of llama-server `/props` for live `n_ctx` & `modalities`."""
+        base_url, _model, api_key = self.endpoint_config(use_vision=use_vision)
+        origin = base_url[:-3] if base_url.endswith("/v1") else base_url
+        url = f"{origin.rstrip('/')}/props"
+        try:
+            with self._new_client(timeout=3.0) as client:
+                resp = client.get(url, headers=self._headers(api_key))
+            if resp.status_code >= 400:
+                return None
+            data = resp.json()
+            if not isinstance(data, dict):
+                return None
+            dgs = data.get("default_generation_settings") or {}
+            modalities = data.get("modalities")
+            return {
+                "n_ctx": _safe_int(dgs.get("n_ctx")),
+                "modalities": modalities if isinstance(modalities, dict) else None,
+            }
+        except Exception:
+            return None
+
     def chat_completion(
         self,
         messages: list[dict[str, Any]],
@@ -434,29 +467,70 @@ class OpenAICompatClient:
         trace_label: str = "",
         trace_meta: dict[str, Any] | None = None,
     ) -> str:
-        """Send a chat completion request with graceful fallback and optional tracing."""
+        """Send a chat completion request with profile-aware defaults, fallback, and tracing."""
         base_url, model, api_key = self.endpoint_config(use_vision=use_vision)
         url = f"{base_url}/chat/completions"
+        profile = self.active_profile()
+        use_settings_defaults = profile.id == DEFAULT_PROFILE_ID
 
-        temp = self.settings.llm_temperature if temperature is None else float(temperature)
-        eff_top_p = self.settings.llm_top_p if top_p is None else float(top_p)
-        eff_top_k = self.settings.llm_top_k if top_k is None else int(top_k)
-        eff_repeat_penalty = (
-            self.settings.llm_repeat_penalty
-            if repeat_penalty is None
-            else float(repeat_penalty)
+        if temperature is not None:
+            temp = float(temperature)
+        elif not use_settings_defaults and profile.temperature is not None:
+            temp = float(profile.temperature)
+        else:
+            temp = self.settings.llm_temperature
+
+        if top_p is not None:
+            eff_top_p = float(top_p)
+        elif not use_settings_defaults and profile.top_p is not None:
+            eff_top_p = float(profile.top_p)
+        else:
+            eff_top_p = self.settings.llm_top_p
+
+        if top_k is not None:
+            eff_top_k: int | None = int(top_k)
+        elif not use_settings_defaults:
+            eff_top_k = int(profile.top_k) if profile.top_k is not None else None
+        else:
+            eff_top_k = self.settings.llm_top_k
+
+        if repeat_penalty is not None:
+            eff_repeat_penalty: float | None = float(repeat_penalty)
+        elif not use_settings_defaults:
+            eff_repeat_penalty = (
+                float(profile.repeat_penalty) if profile.repeat_penalty is not None else None
+            )
+        else:
+            eff_repeat_penalty = self.settings.llm_repeat_penalty
+
+        if max_tokens is not None:
+            out_tokens = int(max_tokens)
+        elif not use_settings_defaults:
+            out_tokens = int(profile.max_output_tokens)
+        else:
+            out_tokens = self.settings.llm_reserved_output_tokens
+
+        effort = (
+            normalize_reasoning_effort(reasoning_effort)
+            if profile.send_reasoning_effort
+            else None
         )
-        out_tokens = (
-            self.settings.llm_reserved_output_tokens
-            if max_tokens is None
-            else int(max_tokens)
-        )
-        effort = normalize_reasoning_effort(reasoning_effort)
         should_disable_thinking = (
-            self.settings.llm_disable_thinking
-            if disable_thinking is None
-            else bool(disable_thinking)
+            False
+            if not profile.send_disable_thinking
+            else (
+                self.settings.llm_disable_thinking
+                if disable_thinking is None
+                else bool(disable_thinking)
+            )
         )
+        eff_response_format = response_format
+        if (
+            eff_response_format is not None
+            and not profile.supports_json_schema
+            and eff_response_format.get("type") == "json_schema"
+        ):
+            eff_response_format = None
 
         payload: dict[str, Any] = {
             "model": model,
@@ -466,16 +540,23 @@ class OpenAICompatClient:
             "max_tokens": out_tokens,
             "stream": False,
         }
-        if eff_top_k > 0:
+        if eff_top_k is not None and eff_top_k > 0:
             payload["top_k"] = eff_top_k
-        if eff_repeat_penalty > 0:
+        if eff_repeat_penalty is not None and eff_repeat_penalty > 0:
             payload["repeat_penalty"] = eff_repeat_penalty
         if effort is not None:
             payload["reasoning_effort"] = effort
         if should_disable_thinking and (effort in (None, "none", "minimal")):
             payload["chat_template_kwargs"] = {"enable_thinking": False}
-        if response_format is not None:
-            payload["response_format"] = response_format
+        if eff_response_format is not None:
+            payload["response_format"] = eff_response_format
+
+        trace_top_k = eff_top_k if (eff_top_k is not None and eff_top_k > 0) else None
+        trace_repeat = (
+            eff_repeat_penalty
+            if (eff_repeat_penalty is not None and eff_repeat_penalty > 0)
+            else None
+        )
 
         t0 = time.perf_counter()
         try:
@@ -490,14 +571,14 @@ class OpenAICompatClient:
                     use_vision=use_vision,
                     temperature=temp,
                     top_p=eff_top_p,
-                    top_k=eff_top_k if eff_top_k > 0 else None,
-                    repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
+                    top_k=trace_top_k,
+                    repeat_penalty=trace_repeat,
                     max_tokens=out_tokens,
                     reasoning_effort=effort,
                     messages=messages,
                     latency_ms=latency_ms,
                     status="error",
-                    response_format=response_format,
+                    response_format=eff_response_format,
                     error=str(exc),
                     trace_meta=trace_meta,
                 )
@@ -514,8 +595,8 @@ class OpenAICompatClient:
                     use_vision=use_vision,
                     temperature=temp,
                     top_p=eff_top_p,
-                    top_k=eff_top_k if eff_top_k > 0 else None,
-                    repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
+                    top_k=trace_top_k,
+                    repeat_penalty=trace_repeat,
                     max_tokens=out_tokens,
                     reasoning_effort=effort,
                     messages=messages,
@@ -523,7 +604,7 @@ class OpenAICompatClient:
                     status="error",
                     usage=resp_json.get("usage"),
                     timings=resp_json.get("timings"),
-                    response_format=response_format,
+                    response_format=eff_response_format,
                     error="LLM returned no choices in response.",
                     trace_meta=trace_meta,
                 )
@@ -551,8 +632,8 @@ class OpenAICompatClient:
                 use_vision=use_vision,
                 temperature=temp,
                 top_p=eff_top_p,
-                top_k=eff_top_k if eff_top_k > 0 else None,
-                repeat_penalty=eff_repeat_penalty if eff_repeat_penalty > 0 else None,
+                top_k=trace_top_k,
+                repeat_penalty=trace_repeat,
                 max_tokens=out_tokens,
                 reasoning_effort=effort,
                 messages=messages,
@@ -563,7 +644,7 @@ class OpenAICompatClient:
                 finish_reason=first.get("finish_reason"),
                 usage=resp_json.get("usage"),
                 timings=resp_json.get("timings"),
-                response_format=response_format,
+                response_format=eff_response_format,
                 trace_meta=trace_meta,
             )
         return cleaned

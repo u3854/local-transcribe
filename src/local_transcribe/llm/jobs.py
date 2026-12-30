@@ -12,6 +12,7 @@ from typing import Any, Callable
 from local_transcribe.config import Settings
 from local_transcribe.llm.client import LlmTraceRecorder, OpenAICompatClient
 from local_transcribe.llm.notes import PipelineCancelled, run_notes_pipeline
+from local_transcribe.llm.profiles import resolve_profile
 from local_transcribe.llm.translate import (
     SrtTranslationCancelled,
     run_srt_translation_pipeline,
@@ -146,6 +147,12 @@ class LlmJobManager:
     ) -> LlmJob:
         # Verify session exists eagerly
         self.cache.read_segments(session_id)
+        profile = resolve_profile(self.settings.llm_profile, self.settings.cache_dir)
+        if not profile.supports_notes:
+            raise ValueError(
+                f"Active LLM profile '{profile.label}' does not support Notes generation. "
+                "Switch to a general/VLM profile (e.g., Gemma 4) in Settings."
+            )
 
         job_id = f"llm_{datetime.now().strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}"
         job = LlmJob(job_id=job_id, kind="notes", target_id=session_id)
@@ -179,6 +186,8 @@ class LlmJobManager:
         include_visuals: bool = True,
         bilingual: bool = False,
         glossary: str = "",
+        background_context: str = "",
+        strategy: str | None = None,
         batch_size: int | None = None,
         reasoning_effort: str | None = None,
         cooldown_every_n: int | None = None,
@@ -204,6 +213,8 @@ class LlmJobManager:
                 "include_visuals": include_visuals,
                 "bilingual": bilingual,
                 "glossary": glossary,
+                "background_context": background_context,
+                "strategy": strategy,
                 "batch_size": batch_size,
                 "reasoning_effort": reasoning_effort,
                 "cooldown_every_n": cooldown_every_n,
@@ -247,10 +258,12 @@ class LlmJobManager:
                 frames = self.cache.list_session_frames(session_id)
                 frames_dir = self.settings.sessions_dir / Path(session_id).name / "frames"
 
+                active_profile = resolve_profile(self.settings.llm_profile, self.settings.cache_dir)
                 trace_recorder = LlmTraceRecorder(
                     kind="notes",
                     target_id=session_id,
                     model_id=self.settings.llm_model,
+                    profile_id=active_profile.id,
                     record_prompts=self.settings.llm_save_trace,
                 )
                 job.trace_recorder = trace_recorder
@@ -322,6 +335,8 @@ class LlmJobManager:
         include_visuals: bool,
         bilingual: bool,
         glossary: str,
+        background_context: str,
+        strategy: str | None,
         batch_size: int | None,
         reasoning_effort: str | None,
         cooldown_every_n: int | None,
@@ -341,9 +356,18 @@ class LlmJobManager:
                 if srt_job is None or not srt_job.srt_text.strip():
                     raise FileNotFoundError(f"SRT job not found: {srt_job_id}")
 
+                active_profile = resolve_profile(self.settings.llm_profile, self.settings.cache_dir)
+                eff_strategy = (strategy or "").strip() or active_profile.translate_strategy
+                want_frames = (
+                    include_visuals
+                    and self.settings.llm_enable_vision
+                    and active_profile.supports_vision
+                    and eff_strategy == "scene_grounded"
+                )
+
                 frames = []
                 frames_dir: Path | None = None
-                if include_visuals and self.settings.llm_enable_vision:
+                if want_frames:
                     job.message = "Checking / extracting video keyframes for scene context..."
                     frames = self.srt_jobs.ensure_job_frames(
                         srt_job_id,
@@ -362,6 +386,8 @@ class LlmJobManager:
                     kind="translate",
                     target_id=srt_job_id,
                     model_id=self.settings.llm_model,
+                    profile_id=active_profile.id,
+                    strategy=eff_strategy,
                     record_prompts=self.settings.llm_save_trace,
                 )
                 job.trace_recorder = trace_recorder
@@ -377,6 +403,9 @@ class LlmJobManager:
                     include_visuals=include_visuals,
                     bilingual=bilingual,
                     glossary=glossary,
+                    background_context=background_context,
+                    strategy=strategy,
+                    profile=active_profile,
                     reasoning_effort=reasoning_effort,
                     cooldown_every_n=cooldown_every_n,
                     cooldown_sec=cooldown_sec,

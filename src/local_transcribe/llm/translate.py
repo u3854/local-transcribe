@@ -16,6 +16,13 @@ from local_transcribe.llm.client import (
     cooperative_cooldown,
     encode_image_data_url,
 )
+from local_transcribe.llm.profiles import (
+    DEFAULT_PROFILE_ID,
+    VALID_TRANSLATE_STRATEGIES,
+    ModelProfile,
+    format_glossary_lines,
+    resolve_profile,
+)
 from local_transcribe.storage.cache import format_ms_clock
 from local_transcribe.stt.srt import SrtCue, format_srt, wrap_subtitle_lines
 from local_transcribe.visual.frames import VisualFrame
@@ -24,6 +31,8 @@ _SRT_TIME_RE = re.compile(
     r"^\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{1,3}):(\d{2}):(\d{2})[,.](\d{3})"
 )
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(.*?)```", re.DOTALL | re.IGNORECASE)
+_XML_TAG_RE = re.compile(r"<s(\d+)>\s*(.*?)\s*</s\1>", re.DOTALL)
+_PIPE_LINE_RE = re.compile(r"^\s*(\d+)\s*\|\|\|\s*(.+?)\s*$")
 
 _SRT_TRANSLATION_SCHEMA: dict[str, Any] = {
     "type": "json_schema",
@@ -66,6 +75,8 @@ class SrtTranslationResult:
     used_frame_count: int = 0
     fallback_cues: int = 0
     scene_briefs: list[str] = field(default_factory=list)
+    profile_id: str = DEFAULT_PROFILE_ID
+    strategy: str = "scene_grounded"
     trace_summary: dict[str, Any] | None = None
 
 
@@ -406,6 +417,191 @@ def _translate_batch_cues(
     return final_map, fallback_count
 
 
+def _build_hymt_context_prefix(
+    *,
+    background_context: str = "",
+    scene_brief: str = "",
+    prior_lines: list[str] | None = None,
+    glossary: str = "",
+    profile: ModelProfile,
+) -> str:
+    """Build Hy-MT3 style [Background Information] and terminology prefix blocks."""
+    sections: list[str] = []
+
+    if profile.supports_background_context:
+        bg_parts: list[str] = []
+        if background_context.strip():
+            bg_parts.append(background_context.strip())
+        if scene_brief.strip():
+            bg_parts.append(scene_brief.strip())
+        if prior_lines:
+            cleaned_lines = [ln.replace("\n", " ").strip() for ln in prior_lines if ln.strip()]
+            if cleaned_lines:
+                bg_parts.append(
+                    "Previous lines for context only (DO NOT translate these):\n"
+                    + "\n".join(f"- {ln}" for ln in cleaned_lines)
+                )
+        if bg_parts:
+            sections.append("[Background Information]\n" + "\n\n".join(bg_parts))
+
+    if profile.supports_glossary and glossary.strip():
+        gloss_lines = format_glossary_lines(glossary)
+        if gloss_lines:
+            sections.append("Reference the following translations:\n" + "\n".join(gloss_lines))
+
+    return ("\n\n".join(sections) + "\n\n") if sections else ""
+
+
+def _parse_xml_tag_batch(
+    raw_text: str,
+    expected_indices: list[int],
+) -> dict[int, str]:
+    """Extract `<sN>...</sN>` translations matching `expected_indices`."""
+    expected_set = set(expected_indices)
+    found: dict[int, str] = {}
+    for match in _XML_TAG_RE.finditer(raw_text or ""):
+        idx = int(match.group(1))
+        if idx not in expected_set:
+            continue
+        txt = match.group(2).strip()
+        if txt:
+            found[idx] = txt
+    return found
+
+
+def _parse_pipe_batch(
+    raw_text: str,
+    expected_indices: list[int],
+) -> dict[int, str]:
+    """Extract `N ||| text` translations matching `expected_indices`."""
+    expected_set = set(expected_indices)
+    found: dict[int, str] = {}
+    for line in (raw_text or "").splitlines():
+        match = _PIPE_LINE_RE.match(line)
+        if not match:
+            continue
+        idx = int(match.group(1))
+        if idx not in expected_set:
+            continue
+        txt = match.group(2).strip()
+        if txt:
+            found[idx] = txt
+    return found
+
+
+def _translate_cue_direct(
+    client: OpenAICompatClient,
+    cue: SrtCue,
+    *,
+    target_language: str,
+    prefix: str,
+    reasoning_effort: str | None,
+    profile: ModelProfile,
+    trace_recorder: LlmTraceRecorder | None = None,
+    stage: str = "cue_direct",
+    label: str = "Translate Cue",
+) -> str:
+    """Translate a single cue using a strict user-only prompt with no schema overhead."""
+    if prefix:
+        prompt = (
+            f"{prefix}"
+            f"Translate ONLY the following source text into {target_language}, and output only "
+            "the translation result without any extra explanation:\n\n"
+            f"[Source Text]\n{cue.text}"
+        )
+    else:
+        prompt = (
+            f"Translate the following text into {target_language}, and output only the "
+            "translation result without any extra explanation:\n\n"
+            f"{cue.text}"
+        )
+    eff_temp = None if profile.id != DEFAULT_PROFILE_ID else client.settings.llm_temperature
+    out = client.chat_completion(
+        [{"role": "user", "content": prompt}],
+        temperature=eff_temp,
+        reasoning_effort=reasoning_effort,
+        use_vision=False,
+        trace=trace_recorder,
+        trace_stage=stage,
+        trace_label=label,
+    ).strip()
+    return out or cue.text
+
+
+def _translate_batch_tagged(
+    client: OpenAICompatClient,
+    batch: list[SrtCue],
+    *,
+    mode: str,  # "xml_batch" | "pipe_batch"
+    target_language: str,
+    prefix: str,
+    reasoning_effort: str | None,
+    profile: ModelProfile,
+    trace_recorder: LlmTraceRecorder | None = None,
+    batch_index: int = 1,
+    total_batches: int = 1,
+    cancel_event: threading.Event | None = None,
+) -> tuple[dict[int, str], int]:
+    """Translate a cue batch via `<sN>` XML tags or `N ||| text`, with per-cue fallback."""
+    expected_indices = [c.index for c in batch]
+    if mode == "pipe_batch":
+        body = "\n".join(f"{c.index} ||| {c.text.replace(chr(10), ' ')}" for c in batch)
+        instruction = (
+            f"Translate ONLY the numbered lines below into {target_language}. "
+            "Preserve every leading index number and `|||` delimiter exactly. "
+            "Output only the translated lines without any extra explanation:"
+        )
+    else:
+        body = "\n".join(f"<s{c.index}>{c.text}</s{c.index}>" for c in batch)
+        first_idx, last_idx = expected_indices[0], expected_indices[-1]
+        instruction = (
+            f"Translate ONLY the text inside each <sN>...</sN> tag into {target_language}. "
+            f"Preserve every tag <s{first_idx}> through <s{last_idx}> exactly in place and keep "
+            "line breaks inside a tag only where natural. Output only the translated tagged lines "
+            "without any extra explanation:"
+        )
+
+    prompt = f"{prefix}{instruction}\n\n{body}"
+    eff_temp = None if profile.id != DEFAULT_PROFILE_ID else client.settings.llm_temperature
+    raw = client.chat_completion(
+        [{"role": "user", "content": prompt}],
+        temperature=eff_temp,
+        reasoning_effort=reasoning_effort,
+        use_vision=False,
+        trace=trace_recorder,
+        trace_stage=f"batch_{batch_index}_translate_{mode}",
+        trace_label=f"Batch {batch_index}/{total_batches} Translate ({mode})",
+    )
+    parsed = (
+        _parse_pipe_batch(raw, expected_indices)
+        if mode == "pipe_batch"
+        else _parse_xml_tag_batch(raw, expected_indices)
+    )
+
+    fallback_count = 0
+    final_map: dict[int, str] = {}
+    for cue in batch:
+        if cue.index in parsed:
+            final_map[cue.index] = parsed[cue.index]
+            continue
+        if cancel_event and cancel_event.is_set():
+            raise SrtTranslationCancelled("SRT translation cancelled by user.")
+        # Salvage any missing/mismatched cue cleanly with direct 1-to-1 translation
+        final_map[cue.index] = _translate_cue_direct(
+            client,
+            cue,
+            target_language=target_language,
+            prefix=prefix,
+            reasoning_effort=reasoning_effort,
+            profile=profile,
+            trace_recorder=trace_recorder,
+            stage=f"batch_{batch_index}_fallback_cue_{cue.index}",
+            label=f"Batch {batch_index}/{total_batches} Cue {cue.index} Fallback",
+        )
+        fallback_count += 1
+    return final_map, fallback_count
+
+
 def run_srt_translation_pipeline(
     client: OpenAICompatClient,
     settings: Settings,
@@ -419,6 +615,9 @@ def run_srt_translation_pipeline(
     include_visuals: bool = True,
     bilingual: bool = False,
     glossary: str = "",
+    background_context: str = "",
+    strategy: str | None = None,
+    profile: ModelProfile | None = None,
     reasoning_effort: str | None = None,
     cooldown_every_n: int | None = None,
     cooldown_sec: float | None = None,
@@ -426,7 +625,7 @@ def run_srt_translation_pipeline(
     on_progress: Callable[[float, int, int, str], None] | None = None,
     trace_recorder: LlmTraceRecorder | None = None,
 ) -> SrtTranslationResult:
-    """Translate an SRT file in scene-grounded batches with strict timestamp/index fidelity."""
+    """Translate an SRT file using the active profile's strategy & prompt conventions."""
     lang = target_language.strip()
     if not lang:
         raise ValueError("Target language is required for SRT translation.")
@@ -435,16 +634,51 @@ def run_srt_translation_pipeline(
     if not cues:
         raise ValueError("SRT file contains no valid subtitle cues.")
 
-    eff_batch_size = max(1, batch_size or settings.llm_srt_batch_size)
+    active_profile = profile or resolve_profile(settings.llm_profile, settings.cache_dir)
+    requested_strategy = (strategy or "").strip() or active_profile.translate_strategy
+    if requested_strategy not in VALID_TRANSLATE_STRATEGIES:
+        raise ValueError(
+            f"Unknown translation strategy '{requested_strategy}'. "
+            f"Expected one of: {', '.join(VALID_TRANSLATE_STRATEGIES)}."
+        )
+    eff_strategy = requested_strategy
+    if eff_strategy == "scene_grounded" and not active_profile.supports_summarization:
+        eff_strategy = (
+            "xml_batch"
+            if (active_profile.supports_background_context or active_profile.supports_glossary)
+            else "per_cue"
+        )
+
+    eff_batch_size = (
+        1
+        if eff_strategy == "per_cue"
+        else max(1, batch_size or settings.llm_srt_batch_size)
+    )
+    can_use_vision = bool(
+        eff_strategy == "scene_grounded"
+        and include_visuals
+        and settings.llm_enable_vision
+        and active_profile.supports_vision
+        and frames
+        and frames_dir
+    )
     eff_frames_per_batch = (
         0
-        if not (include_visuals and settings.llm_enable_vision and frames and frames_dir)
-        else (settings.llm_srt_frames_per_batch if frames_per_batch is None else max(0, frames_per_batch))
+        if not can_use_vision
+        else (
+            settings.llm_srt_frames_per_batch
+            if frames_per_batch is None
+            else max(0, frames_per_batch)
+        )
     )
     effort = (
-        settings.llm_translate_reasoning_effort
-        if reasoning_effort is None
-        else reasoning_effort
+        (
+            settings.llm_translate_reasoning_effort
+            if reasoning_effort is None
+            else reasoning_effort
+        )
+        if active_profile.send_reasoning_effort
+        else None
     )
     eff_cooldown_n = (
         settings.llm_cooldown_every_n_batches
@@ -461,7 +695,9 @@ def run_srt_translation_pipeline(
         cues[i : i + eff_batch_size] for i in range(0, len(cues), eff_batch_size)
     ]
     total_batches = len(batches)
-    total_steps = total_batches * 2
+    total_steps = (
+        total_batches * 2 if eff_strategy == "scene_grounded" else total_batches
+    )
     completed_steps = 0
 
     def _report(msg: str) -> None:
@@ -470,6 +706,7 @@ def run_srt_translation_pipeline(
             on_progress(frac, completed_steps, total_steps, msg)
 
     prior_brief = ""
+    prior_source_lines: list[str] = []
     scene_briefs: list[str] = []
     translated_cues: list[SrtCue] = []
     used_frame_ids: set[str] = set()
@@ -479,62 +716,148 @@ def run_srt_translation_pipeline(
         if cancel_event and cancel_event.is_set():
             raise SrtTranslationCancelled("SRT translation cancelled by user.")
 
-        batch_start_ms = batch[0].start_ms
-        batch_end_ms = batch[-1].end_ms
-        batch_frames = (
-            select_batch_frames(
-                frames or [],
-                batch_start_ms,
-                batch_end_ms,
-                max_frames=eff_frames_per_batch,
+        scene_brief = ""
+        if eff_strategy == "scene_grounded":
+            batch_start_ms = batch[0].start_ms
+            batch_end_ms = batch[-1].end_ms
+            batch_frames = (
+                select_batch_frames(
+                    frames or [],
+                    batch_start_ms,
+                    batch_end_ms,
+                    max_frames=eff_frames_per_batch,
+                )
+                if eff_frames_per_batch > 0
+                else []
             )
-            if eff_frames_per_batch > 0
-            else []
-        )
 
-        _report(f"Summarizing scene {b_idx}/{total_batches}...")
-        brief_msgs, used_vision, attached_frames_meta = _build_scene_brief_messages(
-            batch,
-            batch_frames,
-            prior_brief=prior_brief,
-            frames_dir=frames_dir,
-            settings=settings,
-            glossary=glossary,
-        )
-        if used_vision:
-            for f in batch_frames:
-                used_frame_ids.add(f.frame_id)
+            _report(f"Summarizing scene {b_idx}/{total_batches}...")
+            brief_msgs, used_vision, attached_frames_meta = _build_scene_brief_messages(
+                batch,
+                batch_frames,
+                prior_brief=prior_brief,
+                frames_dir=frames_dir,
+                settings=settings,
+                glossary=glossary,
+            )
+            if used_vision:
+                for f in batch_frames:
+                    used_frame_ids.add(f.frame_id)
 
-        scene_brief = client.chat_completion(
-            brief_msgs,
-            temperature=settings.llm_temperature,
-            max_tokens=180,
-            reasoning_effort=effort,
-            use_vision=used_vision,
-            trace=trace_recorder,
-            trace_stage=f"batch_{b_idx}_scene_brief",
-            trace_label=f"Batch {b_idx}/{total_batches} Scene Brief",
-            trace_meta={"frames": attached_frames_meta},
-        ).strip()
-        scene_briefs.append(scene_brief)
-        completed_steps += 1
+            brief_temp = (
+                settings.llm_temperature
+                if active_profile.id == DEFAULT_PROFILE_ID
+                else None
+            )
+            scene_brief = client.chat_completion(
+                brief_msgs,
+                temperature=brief_temp,
+                max_tokens=180,
+                reasoning_effort=effort,
+                use_vision=used_vision,
+                trace=trace_recorder,
+                trace_stage=f"batch_{b_idx}_scene_brief",
+                trace_label=f"Batch {b_idx}/{total_batches} Scene Brief",
+                trace_meta={"frames": attached_frames_meta},
+            ).strip()
+            scene_briefs.append(scene_brief)
+            completed_steps += 1
 
-        if cancel_event and cancel_event.is_set():
-            raise SrtTranslationCancelled("SRT translation cancelled by user.")
+            if cancel_event and cancel_event.is_set():
+                raise SrtTranslationCancelled("SRT translation cancelled by user.")
 
-        _report(f"Translating batch {b_idx}/{total_batches} into {lang}...")
-        translated_map, fallback_cnt = _translate_batch_cues(
-            client,
-            batch,
-            scene_brief=scene_brief,
-            target_language=lang,
-            glossary=glossary,
-            reasoning_effort=effort,
-            settings=settings,
-            trace_recorder=trace_recorder,
-            batch_index=b_idx,
-            total_batches=total_batches,
-        )
+            _report(f"Translating batch {b_idx}/{total_batches} into {lang}...")
+            if active_profile.supports_json_schema and active_profile.supports_system_prompt:
+                combined_brief = "\n\n".join(
+                    p for p in (background_context.strip(), scene_brief) if p
+                )
+                translated_map, fallback_cnt = _translate_batch_cues(
+                    client,
+                    batch,
+                    scene_brief=combined_brief,
+                    target_language=lang,
+                    glossary=glossary,
+                    reasoning_effort=effort or "",
+                    settings=settings,
+                    trace_recorder=trace_recorder,
+                    batch_index=b_idx,
+                    total_batches=total_batches,
+                )
+            else:
+                prefix = _build_hymt_context_prefix(
+                    background_context=background_context,
+                    scene_brief=scene_brief,
+                    glossary=glossary,
+                    profile=active_profile,
+                )
+                translated_map, fallback_cnt = _translate_batch_tagged(
+                    client,
+                    batch,
+                    mode="xml_batch",
+                    target_language=lang,
+                    prefix=prefix,
+                    reasoning_effort=effort,
+                    profile=active_profile,
+                    trace_recorder=trace_recorder,
+                    batch_index=b_idx,
+                    total_batches=total_batches,
+                    cancel_event=cancel_event,
+                )
+            prior_brief = scene_brief
+        elif eff_strategy == "per_cue":
+            cue = batch[0]
+            _report(f"Translating cue {b_idx}/{total_batches} into {lang}...")
+            rolling = (
+                prior_source_lines[-active_profile.rolling_context_lines :]
+                if active_profile.translate_use_rolling_context
+                else None
+            )
+            prefix = _build_hymt_context_prefix(
+                background_context=background_context,
+                prior_lines=rolling,
+                glossary=glossary,
+                profile=active_profile,
+            )
+            translated_text = _translate_cue_direct(
+                client,
+                cue,
+                target_language=lang,
+                prefix=prefix,
+                reasoning_effort=effort,
+                profile=active_profile,
+                trace_recorder=trace_recorder,
+                stage=f"cue_{b_idx}_translate",
+                label=f"Cue {b_idx}/{total_batches} Translate",
+            )
+            translated_map, fallback_cnt = {cue.index: translated_text}, 0
+        else:
+            # "xml_batch" or "pipe_batch"
+            _report(f"Translating batch {b_idx}/{total_batches} into {lang}...")
+            rolling = (
+                prior_source_lines[-active_profile.rolling_context_lines :]
+                if active_profile.translate_use_rolling_context
+                else None
+            )
+            prefix = _build_hymt_context_prefix(
+                background_context=background_context,
+                prior_lines=rolling,
+                glossary=glossary,
+                profile=active_profile,
+            )
+            translated_map, fallback_cnt = _translate_batch_tagged(
+                client,
+                batch,
+                mode=eff_strategy,
+                target_language=lang,
+                prefix=prefix,
+                reasoning_effort=effort,
+                profile=active_profile,
+                trace_recorder=trace_recorder,
+                batch_index=b_idx,
+                total_batches=total_batches,
+                cancel_event=cancel_event,
+            )
+
         fallback_total += fallback_cnt
         completed_steps += 1
 
@@ -554,8 +877,7 @@ def run_srt_translation_pipeline(
                     text=final_text,
                 )
             )
-
-        prior_brief = scene_brief
+            prior_source_lines.append(cue.text)
 
         if (
             b_idx < total_batches
@@ -589,5 +911,7 @@ def run_srt_translation_pipeline(
         used_frame_count=len(used_frame_ids),
         fallback_cues=fallback_total,
         scene_briefs=scene_briefs,
+        profile_id=active_profile.id,
+        strategy=eff_strategy,
         trace_summary=trace_recorder.summary() if trace_recorder is not None else None,
     )

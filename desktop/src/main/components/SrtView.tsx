@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Copy, Download, Languages, Upload } from "lucide-react";
 import { desktopCommands, serverApi } from "../../shared/api";
-import type { LlmJobStatus, SrtJob } from "../../shared/types";
+import type { LlmHealthStatus, LlmJobStatus, SrtJob } from "../../shared/types";
 
 interface SrtViewProps {
   serverUrl: string;
@@ -19,13 +19,21 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
 
   // Translation state
   const [translateOpen, setTranslateOpen] = useState(false);
+  const [llmStatus, setLlmStatus] = useState<LlmHealthStatus | null>(null);
   const [targetLang, setTargetLang] = useState("");
   const [glossary, setGlossary] = useState("");
+  const [backgroundContext, setBackgroundContext] = useState("");
+  const [strategy, setStrategy] = useState("");
   const [useVisuals, setUseVisuals] = useState(true);
   const [bilingual, setBilingual] = useState(false);
   const [transJob, setTransJob] = useState<LlmJobStatus | null>(null);
   const [translatedSrt, setTranslatedSrt] = useState("");
   const [transId, setTransId] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!connected || !translateOpen) return;
+    serverApi.getLlmStatus(serverUrl).then(setLlmStatus).catch(() => {});
+  }, [connected, translateOpen, serverUrl]);
 
   useEffect(() => {
     if (!connected) return;
@@ -115,11 +123,14 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
       onToast("Enter a target language first");
       return;
     }
+    const profileSupportsVision = llmStatus?.profile?.supports_vision ?? true;
     try {
       const created = await serverApi.startSrtTranslate(serverUrl, activeJob.job_id, {
         target_language: targetLang.trim(),
         glossary: glossary.trim(),
-        use_visual_context: useVisuals,
+        background_context: backgroundContext.trim(),
+        ...(strategy ? { strategy } : {}),
+        include_visuals: profileSupportsVision ? useVisuals : false,
         bilingual,
       });
       setTransJob(created);
@@ -275,9 +286,15 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
           </div>
         </div>
 
-        {translateOpen && activeJob && (
+        {translateOpen && activeJob && (() => {
+          const activeProfile = llmStatus?.profile;
+          const canVision = activeProfile?.supports_vision ?? true;
+          const canBg = activeProfile?.supports_background_context ?? true;
+          const canGlossary = activeProfile?.supports_glossary ?? true;
+          const canSummarize = activeProfile?.supports_summarization ?? true;
+          return (
           <div className="my-3 rounded-xl bg-black/30 border border-white/[0.08] p-3 space-y-2.5">
-            <div className="grid grid-cols-2 gap-2">
+            <div className="grid grid-cols-3 gap-2">
               <input
                 value={targetLang}
                 onChange={(e) => setTargetLang(e.target.value)}
@@ -287,20 +304,61 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
               <input
                 value={glossary}
                 onChange={(e) => setGlossary(e.target.value)}
-                placeholder="Glossary / proper nouns (optional)"
-                className="h-8 px-2.5 rounded-lg bg-black/40 border border-white/[0.08] text-xs text-zinc-100 focus:outline-none"
+                disabled={!canGlossary}
+                placeholder={
+                  canGlossary
+                    ? "Glossary (e.g. TurboSlice = TurboSlice)"
+                    : "Glossary unsupported by profile"
+                }
+                className="h-8 px-2.5 rounded-lg bg-black/40 border border-white/[0.08] text-xs text-zinc-100 disabled:opacity-45 focus:outline-none"
               />
+              <select
+                value={strategy}
+                onChange={(e) => setStrategy(e.target.value)}
+                className="h-8 px-2.5 rounded-lg bg-black/40 border border-white/[0.08] text-xs text-zinc-100 focus:outline-none"
+              >
+                <option value="" className="bg-[#141821]">
+                  Profile default ({activeProfile?.translate_strategy || "scene_grounded"})
+                </option>
+                {canSummarize && (
+                  <option value="scene_grounded" className="bg-[#141821]">
+                    Scene-grounded (Call A + B)
+                  </option>
+                )}
+                <option value="xml_batch" className="bg-[#141821]">
+                  XML tag batch (&lt;sN&gt;)
+                </option>
+                <option value="pipe_batch" className="bg-[#141821]">
+                  Pipe batch (|||)
+                </option>
+                <option value="per_cue" className="bg-[#141821]">
+                  Direct per cue
+                </option>
+              </select>
             </div>
+            {canBg && (
+              <input
+                value={backgroundContext}
+                onChange={(e) => setBackgroundContext(e.target.value)}
+                placeholder='Optional background / tone (e.g. casual tech talk; "smoke test" means software check)'
+                className="w-full h-8 px-2.5 rounded-lg bg-black/40 border border-white/[0.08] text-xs text-zinc-100 focus:outline-none"
+              />
+            )}
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-4 text-xs text-zinc-300">
-                <label className="flex items-center gap-1.5 cursor-pointer">
+                <label
+                  className={`flex items-center gap-1.5 ${
+                    canVision ? "cursor-pointer" : "opacity-45 cursor-not-allowed"
+                  }`}
+                >
                   <input
                     type="checkbox"
-                    checked={useVisuals}
+                    checked={canVision && useVisuals}
+                    disabled={!canVision}
                     onChange={(e) => setUseVisuals(e.target.checked)}
                     className="accent-emerald-500"
                   />
-                  <span>Scene keyframes</span>
+                  <span>{canVision ? "Scene keyframes" : "Scene keyframes (text-only)"}</span>
                 </label>
                 <label className="flex items-center gap-1.5 cursor-pointer">
                   <input
@@ -370,7 +428,8 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
               </div>
             )}
           </div>
-        )}
+          );
+        })()}
 
         <textarea
           readOnly

@@ -192,11 +192,45 @@ export interface NoteRecord {
   referenced_frames?: string[];
 }
 
+export type TranslateStrategy = "scene_grounded" | "xml_batch" | "pipe_batch" | "per_cue";
+
+export interface LlmModelProfile {
+  id: string;
+  label: string;
+  description: string;
+  temperature: number | null;
+  top_p: number | null;
+  top_k: number | null;
+  repeat_penalty: number | null;
+  context_tokens: number;
+  max_output_tokens: number;
+  supports_vision: boolean;
+  supports_system_prompt: boolean;
+  supports_summarization: boolean;
+  supports_notes: boolean;
+  supports_background_context: boolean;
+  supports_glossary: boolean;
+  translate_strategy: TranslateStrategy;
+  translate_use_rolling_context: boolean;
+}
+
+export interface LlmServerProps {
+  n_ctx?: number | null;
+  modalities?: {
+    vision?: boolean;
+    video?: boolean;
+    audio?: boolean;
+  } | null;
+}
+
 export interface LlmHealthStatus {
   reachable: boolean;
   base_url?: string;
   configured_model?: string;
   available_models?: string[];
+  profile?: LlmModelProfile;
+  profiles?: LlmModelProfile[];
+  server_props?: LlmServerProps | null;
   vision_base_url?: string;
   vision_model?: string;
   has_api_key?: boolean;
@@ -206,6 +240,8 @@ export interface LlmHealthStatus {
 export interface LlmEndpointConfig {
   base_url: string;
   model: string;
+  profile?: string;
+  profiles?: LlmModelProfile[];
   vision_base_url: string;
   vision_model: string;
   has_api_key: boolean;

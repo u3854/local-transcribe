@@ -94,6 +94,7 @@ def runtime_settings_path(cache_dir: Path) -> Path:
 _RUNTIME_LLM_KEYS = (
     "llm_base_url",
     "llm_model",
+    "llm_profile",
     "llm_vision_base_url",
     "llm_vision_model",
     "llm_api_key",
@@ -246,6 +247,7 @@ class Settings:
     llm_base_url: str = "http://127.0.0.1:9931/v1"
     llm_api_key: str = ""
     llm_model: str = "local-model"
+    llm_profile: str = "gemma4"
     llm_vision_base_url: str = ""
     llm_vision_model: str = ""
     llm_timeout_sec: float = 180.0
@@ -341,6 +343,7 @@ class Settings:
             "llm": {
                 "base_url": self.llm_base_url,
                 "model": self.llm_model,
+                "profile": self.llm_profile,
                 "vision_base_url": self.llm_vision_base_url,
                 "vision_model": self.llm_vision_model,
                 "has_api_key": bool(self.llm_api_key.strip()),
@@ -415,6 +418,11 @@ def load_settings(project_root: Path | None = None) -> Settings:
         if "llm_model" in runtime_overrides
         else _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_MODEL", "local-model")
     )
+    llm_profile = (
+        runtime_overrides["llm_profile"].strip() or "gemma4"
+        if "llm_profile" in runtime_overrides
+        else _env_str(env_map, "LOCAL_TRANSCRIBE_LLM_PROFILE", "gemma4")
+    )
     llm_vision_base_url = (
         normalize_llm_base_url(runtime_overrides["llm_vision_base_url"])
         if "llm_vision_base_url" in runtime_overrides
@@ -487,6 +495,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         llm_base_url=llm_base_url,
         llm_api_key=llm_api_key,
         llm_model=llm_model,
+        llm_profile=llm_profile,
         llm_vision_base_url=llm_vision_base_url,
         llm_vision_model=llm_vision_model,
         llm_timeout_sec=_env_float(env_map, "LOCAL_TRANSCRIBE_LLM_TIMEOUT_SEC", 180.0),
