@@ -84,7 +84,7 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
     "gemma4": ModelProfile(
         id="gemma4",
         label="Gemma 4 / General VLM",
-        description="Multimodal notes + scene-grounded JSON batch translation (default).",
+        description="All-purpose vision + text model. Supports AI meeting notes and 2-step scene-grounded SRT translation using optional video keyframes and structured JSON batches.",
         temperature=1.0,
         top_p=0.95,
         top_k=64,
@@ -105,8 +105,8 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
     ),
     "hy-mt3-context": ModelProfile(
         id="hy-mt3-context",
-        label="Hy-MT3 (Context + XML Batch)",
-        description="Text-only MT using [Background Information], glossary, rolling prior cues, and <sN> tags (~1.5x faster than JSON).",
+        label="Hy-MT3 · Fast Context (XML Batch)",
+        description="Dedicated text-only translation model. Single-pass XML <sN> batching with background info, glossary, and the last 3 source lines for continuity (~1.5x faster). Translation only (no AI notes).",
         temperature=0.7,
         top_p=0.6,
         top_k=20,
@@ -128,8 +128,8 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
     ),
     "hy-mt3-scene": ModelProfile(
         id="hy-mt3-scene",
-        label="Hy-MT3 (Hybrid Scene Brief)",
-        description="Text-only rolling Call A scene brief fed into Call B [Background Information] with <sN> tag batching (verified on heresy-ara).",
+        label="Hy-MT3 · Scene Summary (Hybrid)",
+        description="Text-only 2-step translation: first drafts a short topic brief from each batch of lines, then translates via XML <sN> tags using that brief + glossary. Higher consistency than Fast Context, no vision or AI notes.",
         temperature=0.7,
         top_p=0.6,
         top_k=20,
@@ -150,8 +150,8 @@ BUILTIN_PROFILES: dict[str, ModelProfile] = {
     ),
     "direct-mt": ModelProfile(
         id="direct-mt",
-        label="Direct MT (Strict Per-Cue)",
-        description="Barebones 1-to-1 user-only translation with no batching, context, or images. Safe fallback for strict MT models.",
+        label="Direct MT · Line-by-Line (Strict)",
+        description="Simplest 1-line-at-a-time text translation with no batching, glossary, background context, or images. Slowest, but safest fallback for strict translation models that break formatting in batches.",
         temperature=0.3,
         top_p=0.9,
         top_k=None,

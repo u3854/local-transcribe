@@ -11,6 +11,7 @@ import type {
   ServerStatus,
   SessionSummary,
   SrtJob,
+  SrtTranslationRecord,
   TranscriptSegment,
   UploadedMediaItem,
   UploadProgress,
@@ -280,8 +281,15 @@ export const serverApi = {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
     }),
+  listSrtTranslations: (serverUrl: string, jobId: string) =>
+    apiJson<{ translations: SrtTranslationRecord[] }>(
+      serverUrl,
+      `/api/srt/jobs/${encodeURIComponent(jobId)}/translations`
+    ),
   downloadTranslatedSrtUrl: (serverUrl: string, jobId: string, transId: string) =>
-    withClientIdQuery(`${serverUrl}/api/srt/jobs/${jobId}/translations/${transId}/download`),
+    withClientIdQuery(
+      `${serverUrl}/api/srt/jobs/${encodeURIComponent(jobId)}/translations/${encodeURIComponent(transId)}/download`
+    ),
 
   // Cache
   clearCache: (serverUrl: string, scope: "uploads_and_jobs" | "sessions" | "all") =>

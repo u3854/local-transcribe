@@ -257,6 +257,23 @@ export interface LlmJobStatus {
   result?: Record<string, unknown> | null;
 }
 
+export interface SrtTranslationRecord {
+  trans_id: string;
+  job_id: string;
+  created_at: string;
+  target_language: string;
+  cue_count: number;
+  batch_count: number;
+  used_frame_count: number;
+  fallback_cues: number;
+  bilingual: boolean;
+  model_id: string;
+  profile_id?: string;
+  strategy?: string;
+  has_trace?: boolean;
+  srt_text: string;
+}
+
 export interface SrtJob {
   job_id: string;
   source_name: string;
@@ -264,6 +281,8 @@ export interface SrtJob {
   progress: number;
   message?: string;
   srt_text?: string;
+  duration_sec?: number;
+  frame_count?: number;
   error?: string | null;
   created_at?: string;
   can_extract_frames?: boolean;

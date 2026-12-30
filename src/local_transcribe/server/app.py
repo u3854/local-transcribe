@@ -2028,10 +2028,11 @@ def create_app(
         except FileNotFoundError:
             raise HTTPException(status_code=404, detail="Translation not found")
         stem = Path(job.source_name).stem if job else job_id
-        lang_slug = "".join(
+        raw_slug = "".join(
             ch.lower() if ch.isalnum() else "_"
             for ch in str(meta.get("target_language", "translated"))
-        ).strip("_") or "translated"
+        )
+        lang_slug = "_".join(part for part in raw_slug.split("_") if part) or "translated"
         return FileResponse(
             path,
             media_type="application/x-subrip",

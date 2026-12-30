@@ -425,6 +425,8 @@ class LlmJobManager:
                     fallback_cues=result.fallback_cues,
                     bilingual=bilingual,
                     model_id=self.settings.llm_model,
+                    profile_id=result.profile_id,
+                    strategy=result.strategy,
                     trace_summary=trace_summary,
                     trace_data=trace_recorder.to_dict() if self.settings.llm_save_trace else None,
                 )

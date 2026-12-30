@@ -13,6 +13,7 @@ import type {
   ServerStatus,
   VisualTargetsPayload,
 } from "../../shared/types";
+import HelpTooltip from "./HelpTooltip";
 
 interface SettingsModalProps {
   open: boolean;
@@ -496,7 +497,38 @@ export default function SettingsModal({
             ) : (
               <>
                 <div>
-                  <label className="block text-zinc-400 mb-1">Model Profile (Sampler + Strategy)</label>
+                  <label className="flex items-center gap-1.5 text-zinc-400 mb-1">
+                    <span>Model Profile (Sampler + Strategy)</span>
+                    <HelpTooltip
+                      title="LLM Model Profiles"
+                      maxWidth={310}
+                      content={
+                        <div className="space-y-1.5">
+                          <p>
+                            Profiles tune sampling settings, context limits, prompt formatting, and
+                            feature availability for the model loaded on your LLM server:
+                          </p>
+                          <p>
+                            <strong className="text-zinc-100">Gemma 4 / General VLM:</strong>{" "}
+                            All-purpose vision + text. Enables AI notes &amp; 2-step scene-grounded
+                            SRT translation.
+                          </p>
+                          <p>
+                            <strong className="text-zinc-100">Hy-MT3 · Fast Context:</strong>{" "}
+                            Text-only MT using single-pass XML tags + rolling context (~1.5× faster).
+                          </p>
+                          <p>
+                            <strong className="text-zinc-100">Hy-MT3 · Scene Summary:</strong>{" "}
+                            Text-only 2-step brief + XML tag translation for tighter consistency.
+                          </p>
+                          <p>
+                            <strong className="text-zinc-100">Direct MT:</strong> Line-by-line
+                            fallback with no batching or extra context.
+                          </p>
+                        </div>
+                      }
+                    />
+                  </label>
                   <select
                     value={llmProfile}
                     onChange={(e) => {
@@ -511,10 +543,14 @@ export default function SettingsModal({
                           {
                             id: "gemma4",
                             label: "Gemma 4 / General VLM",
-                            description: "Multimodal notes + scene-grounded JSON batch translation.",
+                            description:
+                              "All-purpose vision + text model. Supports AI meeting notes and 2-step scene-grounded SRT translation.",
                             context_tokens: 16384,
                             supports_vision: true,
                             supports_notes: true,
+                            supports_background_context: true,
+                            supports_glossary: true,
+                            supports_summarization: true,
                             translate_strategy: "scene_grounded",
                           } as LlmModelProfile,
                         ]
@@ -527,13 +563,64 @@ export default function SettingsModal({
                   {(() => {
                     const active = llmProfiles.find((p) => p.id === llmProfile);
                     if (!active) return null;
+                    const strategyLabel =
+                      active.translate_strategy === "scene_grounded"
+                        ? "2-step scene"
+                        : active.translate_strategy === "xml_batch"
+                          ? "XML batch"
+                          : active.translate_strategy === "pipe_batch"
+                            ? "Pipe batch"
+                            : "Per cue";
                     return (
-                      <p className="text-[11px] text-zinc-400 mt-1">
-                        {active.description} (
-                        {active.supports_vision ? "Vision" : "Text-only"} · ctx{" "}
-                        {active.context_tokens} ·{" "}
-                        {active.supports_notes ? "Notes enabled" : "Translate only"})
-                      </p>
+                      <div className="mt-1.5 space-y-1.5">
+                        <p className="text-[11px] text-zinc-400 leading-snug">
+                          {active.description}
+                        </p>
+                        <div className="flex flex-wrap gap-1">
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                              active.supports_vision
+                                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                                : "bg-white/[0.02] border-white/[0.06] text-zinc-500"
+                            }`}
+                          >
+                            {active.supports_vision ? "Vision" : "Text-only"}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-white/[0.03] border-white/[0.08] text-zinc-300">
+                            {strategyLabel}
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                              active.supports_glossary
+                                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                                : "bg-white/[0.02] border-white/[0.06] text-zinc-500"
+                            }`}
+                          >
+                            Glossary
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                              active.supports_background_context
+                                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                                : "bg-white/[0.02] border-white/[0.06] text-zinc-500"
+                            }`}
+                          >
+                            Context
+                          </span>
+                          <span
+                            className={`text-[10px] px-1.5 py-0.5 rounded border ${
+                              active.supports_notes
+                                ? "bg-emerald-500/10 border-emerald-500/25 text-emerald-200"
+                                : "bg-white/[0.02] border-white/[0.06] text-zinc-500"
+                            }`}
+                          >
+                            {active.supports_notes ? "Notes enabled" : "Translate only"}
+                          </span>
+                          <span className="text-[10px] px-1.5 py-0.5 rounded border bg-white/[0.02] border-white/[0.06] text-zinc-400 font-mono tabular-nums">
+                            ctx {active.context_tokens}
+                          </span>
+                        </div>
+                      </div>
                     );
                   })()}
                 </div>

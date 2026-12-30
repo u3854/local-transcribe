@@ -780,6 +780,8 @@ class CacheManager:
         fallback_cues: int,
         bilingual: bool,
         model_id: str,
+        profile_id: str = "",
+        strategy: str = "",
         trace_summary: dict[str, Any] | None = None,
         trace_data: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
@@ -820,6 +822,8 @@ class CacheManager:
             "fallback_cues": fallback_cues,
             "bilingual": bilingual,
             "model_id": model_id,
+            "profile_id": profile_id,
+            "strategy": strategy,
             "has_trace": has_trace,
             "trace_summary": trace_summary,
             "srt_text": srt_text,
