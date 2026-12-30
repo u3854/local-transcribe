@@ -12,6 +12,8 @@ import type {
   SessionSummary,
   SrtJob,
   TranscriptSegment,
+  UploadedMediaItem,
+  UploadProgress,
   VisualFrame,
   VisualTargetsPayload,
 } from "./types";
@@ -193,15 +195,66 @@ export const serverApi = {
   listSrtJobs: (serverUrl: string) => apiJson<{ jobs: SrtJob[] }>(serverUrl, "/api/srt/jobs"),
   getSrtJob: (serverUrl: string, jobId: string) =>
     apiJson<SrtJob>(serverUrl, `/api/srt/jobs/${jobId}`),
-  uploadSrtFile: (serverUrl: string, file: File, language: string) => {
-    const form = new FormData();
-    form.append("file", file);
-    if (language.trim()) form.append("language", language.trim());
-    return apiJson<{ job_id: string }>(serverUrl, "/api/srt/upload", {
-      method: "POST",
-      body: form,
-    });
-  },
+  listSrtUploads: (serverUrl: string) =>
+    apiJson<{ uploads: UploadedMediaItem[] }>(serverUrl, "/api/srt/uploads"),
+  uploadSrtFile: (
+    serverUrl: string,
+    file: File,
+    language: string,
+    onProgress?: (progress: UploadProgress) => void
+  ) =>
+    new Promise<{ job_id: string }>((resolve, reject) => {
+      const form = new FormData();
+      form.append("file", file);
+      if (language.trim()) form.append("language", language.trim());
+
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", `${serverUrl}/api/srt/upload`);
+      if (activeClientId) {
+        xhr.setRequestHeader("X-Client-Id", activeClientId);
+      }
+      xhr.upload.onprogress = (ev) => {
+        if (!onProgress || !ev.lengthComputable || ev.total <= 0) return;
+        const percent = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+        onProgress({ loaded: ev.loaded, total: ev.total, percent });
+      };
+      xhr.onload = () => {
+        let data: { job_id?: string; detail?: string } | null = null;
+        try {
+          data = JSON.parse(xhr.responseText);
+        } catch {
+          data = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && data?.job_id) {
+          resolve({ job_id: data.job_id });
+        } else {
+          reject(new Error(data?.detail || `Upload failed (${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Network error during upload"));
+      xhr.onabort = () => reject(new Error("Upload cancelled"));
+      xhr.send(form);
+    }),
+  transcribeUpload: (serverUrl: string, uploadId: string, language: string) =>
+    apiJson<{ job_id: string }>(
+      serverUrl,
+      `/api/srt/uploads/${encodeURIComponent(uploadId)}/transcribe`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language: language.trim() || null }),
+      }
+    ),
+  retranscribeSrtJob: (serverUrl: string, jobId: string, language: string) =>
+    apiJson<{ job_id: string }>(
+      serverUrl,
+      `/api/srt/jobs/${encodeURIComponent(jobId)}/retranscribe`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ language: language.trim() || null }),
+      }
+    ),
   localSrtPath: (serverUrl: string, path: string, language: string) =>
     apiJson<{ job_id: string }>(serverUrl, "/api/srt/local", {
       method: "POST",
@@ -248,4 +301,16 @@ export function formatClock(ms: number): string {
     return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) {
+    val /= 1024;
+    idx += 1;
+  }
+  return `${idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }

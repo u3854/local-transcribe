@@ -100,6 +100,42 @@ _RUNTIME_LLM_KEYS = (
     "llm_api_key",
 )
 
+_RUNTIME_MODEL_KEY = "model_id"
+
+
+def load_runtime_model_override(cache_dir: Path) -> str | None:
+    """Load persisted runtime Whisper model override if present."""
+    path = runtime_settings_path(cache_dir)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    val = data.get(_RUNTIME_MODEL_KEY)
+    if isinstance(val, str) and val.strip():
+        return val.strip()
+    return None
+
+
+def save_runtime_model_override(cache_dir: Path, model_id: str) -> Path:
+    """Persist last selected Whisper model ID into `cache_dir/runtime_settings.json`."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = runtime_settings_path(cache_dir)
+    existing: dict[str, str] = {}
+    if path.is_file():
+        try:
+            loaded = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+        except Exception:
+            existing = {}
+    existing[_RUNTIME_MODEL_KEY] = str(model_id).strip()
+    path.write_text(json.dumps(existing, indent=2) + "\n", encoding="utf-8")
+    return path
+
 
 def load_runtime_llm_overrides(cache_dir: Path) -> dict[str, str]:
     """Load persisted runtime LLM endpoint overrides if present."""
@@ -401,6 +437,12 @@ def load_settings(project_root: Path | None = None) -> Settings:
     )
 
     runtime_overrides = load_runtime_llm_overrides(cache_path)
+    persisted_model_id = load_runtime_model_override(cache_path)
+    model_id = (
+        persisted_model_id
+        if persisted_model_id
+        else _env_str(env_map, "LOCAL_TRANSCRIBE_MODEL", "mlx-community/whisper-small-mlx")
+    )
     llm_base_url = (
         normalize_llm_base_url(runtime_overrides["llm_base_url"])
         if "llm_base_url" in runtime_overrides and runtime_overrides["llm_base_url"].strip()
@@ -444,7 +486,7 @@ def load_settings(project_root: Path | None = None) -> Settings:
         ),
         cache_dir=cache_path,
         hf_home=hf_home,
-        model_id=_env_str(env_map, "LOCAL_TRANSCRIBE_MODEL", "mlx-community/whisper-small-mlx"),
+        model_id=model_id,
         keep_model_loaded=_env_bool(env_map, "LOCAL_TRANSCRIBE_KEEP_MODEL_LOADED", True),
         language=language,
         sample_rate=_env_int(env_map, "LOCAL_TRANSCRIBE_SAMPLE_RATE", 16000),

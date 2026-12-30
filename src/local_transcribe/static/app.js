@@ -1481,9 +1481,33 @@ async function startUploadSrt() {
   $("srt-progress-fill").style.width = "0%";
 
   try {
-    const res = await fetch("/api/srt/upload", { method: "POST", body: form });
-    const data = await res.json();
-    if (!res.ok) throw new Error(data.detail || "Upload failed");
+    const data = await new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/api/srt/upload");
+      xhr.setRequestHeader("X-Client-Id", getClientId());
+      xhr.upload.onprogress = (ev) => {
+        if (!ev.lengthComputable || ev.total <= 0) return;
+        const pct = Math.min(100, Math.round((ev.loaded / ev.total) * 100));
+        $("srt-status-text").textContent = `Uploading (${formatBytes(ev.loaded)} / ${formatBytes(ev.total)})...`;
+        $("srt-progress-pct").textContent = `${pct}%`;
+        $("srt-progress-fill").style.width = `${pct}%`;
+      };
+      xhr.onload = () => {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(xhr.responseText);
+        } catch {
+          parsed = null;
+        }
+        if (xhr.status >= 200 && xhr.status < 300 && parsed) {
+          resolve(parsed);
+        } else {
+          reject(new Error(parsed?.detail || `Upload failed (${xhr.status})`));
+        }
+      };
+      xhr.onerror = () => reject(new Error("Network error during upload"));
+      xhr.send(form);
+    });
     pollSrtJob(data.job_id);
   } catch (err) {
     showToast(err.message, true);

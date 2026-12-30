@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import subprocess
 import threading
@@ -19,6 +20,16 @@ from local_transcribe.config import Settings
 from local_transcribe.storage.cache import format_ms_srt, sanitize_client_id
 from local_transcribe.visual.frames import VisualFrame, read_frame_records
 from local_transcribe.visual.video_frames import extract_video_keyframes, has_video_stream
+
+
+_UPLOAD_PREFIX_RE = re.compile(r"^\d{8}_\d{6}_[0-9a-f]{6}_(.+)$")
+
+
+def display_upload_name(upload_filename: str) -> str:
+    """Strip internal `<timestamp>_<hex>_` prefix from an uploaded media filename."""
+    safe = Path(upload_filename).name
+    match = _UPLOAD_PREFIX_RE.match(safe)
+    return match.group(1) if match else safe
 
 
 class TranscriberBackend(Protocol):
@@ -70,6 +81,9 @@ class SrtJob:
             "extract_frames": self.extract_frames,
             "has_video": self.has_video,
             "can_extract_frames": bool(
+                self.source_media_path and Path(self.source_media_path).is_file()
+            ),
+            "can_retranscribe": bool(
                 self.source_media_path and Path(self.source_media_path).is_file()
             ),
             "status": self.status,
@@ -426,6 +440,88 @@ class SrtJobManager:
             reverse=True,
         )
         return [j.to_dict() for j in ordered]
+
+    def _upload_job_index(self) -> dict[str, list[SrtJob]]:
+        """Map upload filename inside `uploads_dir` -> jobs referencing it (newest first)."""
+        jobs_by_id: dict[str, SrtJob] = {}
+        if self.settings.jobs_dir.exists():
+            for path in self.settings.jobs_dir.iterdir():
+                if not path.is_dir():
+                    continue
+                loaded = self._load_job_from_disk(path.name)
+                if loaded is not None:
+                    jobs_by_id[loaded.job_id] = loaded
+        with self._lock:
+            for job_id, job in self._jobs.items():
+                jobs_by_id[job_id] = job
+
+        uploads_resolved = self.settings.uploads_dir.resolve()
+        index: dict[str, list[SrtJob]] = {}
+        for job in sorted(jobs_by_id.values(), key=lambda j: j.created_at, reverse=True):
+            if not job.source_media_path:
+                continue
+            try:
+                p = Path(job.source_media_path).resolve()
+            except Exception:
+                continue
+            if p.parent == uploads_resolved:
+                index.setdefault(p.name, []).append(job)
+        return index
+
+    def list_uploads(self, *, client_id: str | None = None) -> list[dict[str, Any]]:
+        """List media files stored in `uploads_dir`, scoped by client when known."""
+        if not self.settings.uploads_dir.exists():
+            return []
+        norm_client_id = sanitize_client_id(client_id)
+        job_index = self._upload_job_index()
+        uploads: list[dict[str, Any]] = []
+        for path in self.settings.uploads_dir.iterdir():
+            if not path.is_file() or path.name.startswith("."):
+                continue
+            related = job_index.get(path.name, [])
+            if norm_client_id is not None and related:
+                if not any(sanitize_client_id(j.client_id) == norm_client_id for j in related):
+                    continue
+            matching_job = (
+                next(
+                    (j for j in related if sanitize_client_id(j.client_id) == norm_client_id),
+                    None,
+                )
+                if norm_client_id is not None
+                else (related[0] if related else None)
+            )
+            stat = path.stat()
+            uploads.append(
+                {
+                    "upload_id": path.name,
+                    "filename": display_upload_name(path.name),
+                    "size_bytes": stat.st_size,
+                    "modified_at": datetime.fromtimestamp(stat.st_mtime).isoformat(
+                        timespec="seconds"
+                    ),
+                    "latest_job_id": matching_job.job_id if matching_job else None,
+                    "latest_status": matching_job.status if matching_job else None,
+                }
+            )
+        uploads.sort(key=lambda u: u["modified_at"], reverse=True)
+        return uploads
+
+    def resolve_upload_path(self, upload_id: str, *, client_id: str | None = None) -> Path | None:
+        """Resolve an uploaded file safely inside `uploads_dir`, honoring client scoping."""
+        safe_name = Path(upload_id).name
+        if not safe_name or safe_name.startswith("."):
+            return None
+        candidate = (self.settings.uploads_dir / safe_name).resolve()
+        if candidate.parent != self.settings.uploads_dir.resolve() or not candidate.is_file():
+            return None
+        norm_client_id = sanitize_client_id(client_id)
+        if norm_client_id is not None:
+            related = self._upload_job_index().get(safe_name, [])
+            if related and not any(
+                sanitize_client_id(j.client_id) == norm_client_id for j in related
+            ):
+                return None
+        return candidate
 
     def _write_job_meta(self, job: SrtJob) -> None:
         job_dir = self.settings.jobs_dir / job.job_id

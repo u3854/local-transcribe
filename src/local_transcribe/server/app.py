@@ -37,6 +37,7 @@ from local_transcribe.config import (
     get_settings,
     normalize_llm_base_url,
     save_runtime_llm_overrides,
+    save_runtime_model_override,
     update_env_host_setting,
 )
 from local_transcribe.llm.client import OpenAICompatClient
@@ -50,7 +51,7 @@ from local_transcribe.storage.cache import (
     format_ms_clock,
     sanitize_client_id,
 )
-from local_transcribe.stt.srt import SrtJobManager
+from local_transcribe.stt.srt import SrtJobManager, display_upload_name
 from local_transcribe.stt.whisper_engine import WhisperEngine
 from local_transcribe.visual.frames import (
     FrameSignature,
@@ -77,6 +78,11 @@ class SelectModelRequest(BaseModel):
 
 class LocalSrtRequest(BaseModel):
     path: str
+    extract_frames: bool | None = None
+    language: str | None = None
+
+
+class RetranscribeRequest(BaseModel):
     extract_frames: bool | None = None
     language: str | None = None
 
@@ -1343,7 +1349,15 @@ def create_app(
             )
         try:
             if hasattr(whisper_engine, "set_model"):
-                return await asyncio.to_thread(whisper_engine.set_model, req.model_id)
+                status = await asyncio.to_thread(whisper_engine.set_model, req.model_id)
+                chosen_id = str(status.get("model_id") or req.model_id).strip()
+                if chosen_id:
+                    next_cfg = replace(app.state.settings, model_id=chosen_id)
+                    app.state.settings = next_cfg
+                    coordinator.settings = next_cfg
+                    srt_manager.settings = next_cfg
+                    save_runtime_model_override(next_cfg.cache_dir, chosen_id)
+                return status
             raise HTTPException(status_code=400, detail="Dynamic model switching not supported by engine.")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc))
@@ -1571,6 +1585,61 @@ def create_app(
             source_name=media_path.name,
             extract_frames=req.extract_frames,
             language=req.language,
+            client_id=cid,
+        )
+        return job.to_dict()
+
+    @app.get("/api/srt/uploads")
+    async def list_srt_uploads(request: Request):
+        return {"uploads": srt_manager.list_uploads(client_id=_client_id(request))}
+
+    @app.post("/api/srt/uploads/{upload_id}/transcribe")
+    async def transcribe_existing_upload(
+        upload_id: str,
+        request: Request,
+        req: RetranscribeRequest | None = None,
+    ):
+        cid = _client_id(request)
+        media_path = srt_manager.resolve_upload_path(upload_id, client_id=cid)
+        if media_path is None:
+            raise HTTPException(status_code=404, detail="Uploaded media file not found on server.")
+        body = req or RetranscribeRequest()
+        job = srt_manager.start_job(
+            media_path,
+            source_name=display_upload_name(media_path.name),
+            extract_frames=body.extract_frames,
+            language=body.language,
+            client_id=cid,
+        )
+        return job.to_dict()
+
+    @app.post("/api/srt/jobs/{job_id}/retranscribe")
+    async def retranscribe_srt_job(
+        job_id: str,
+        request: Request,
+        req: RetranscribeRequest | None = None,
+    ):
+        cid = _client_id(request)
+        existing = _require_srt_job(job_id, cid)
+        if not existing.source_media_path:
+            raise HTTPException(
+                status_code=404,
+                detail="Original media file path is not recorded for this job.",
+            )
+        media_path = Path(existing.source_media_path)
+        if not media_path.is_file():
+            raise HTTPException(
+                status_code=404,
+                detail="Original media file is no longer available on server.",
+            )
+        body = req or RetranscribeRequest()
+        job = srt_manager.start_job(
+            media_path,
+            source_name=existing.source_name,
+            extract_frames=(
+                existing.extract_frames if body.extract_frames is None else body.extract_frames
+            ),
+            language=body.language,
             client_id=cid,
         )
         return job.to_dict()

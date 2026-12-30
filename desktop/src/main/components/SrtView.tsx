@@ -1,7 +1,13 @@
-import { useEffect, useState } from "react";
-import { Copy, Download, Languages, Upload } from "lucide-react";
-import { desktopCommands, serverApi } from "../../shared/api";
-import type { LlmHealthStatus, LlmJobStatus, SrtJob } from "../../shared/types";
+import { useEffect, useRef, useState } from "react";
+import { Copy, Download, Languages, RefreshCw, RotateCcw, Upload, X } from "lucide-react";
+import { desktopCommands, formatBytes, serverApi } from "../../shared/api";
+import type {
+  LlmHealthStatus,
+  LlmJobStatus,
+  SrtJob,
+  UploadedMediaItem,
+  UploadProgress,
+} from "../../shared/types";
 
 interface SrtViewProps {
   serverUrl: string;
@@ -11,11 +17,16 @@ interface SrtViewProps {
 
 export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps) {
   const [jobs, setJobs] = useState<SrtJob[]>([]);
+  const [uploads, setUploads] = useState<UploadedMediaItem[]>([]);
+  const [selectedUploadId, setSelectedUploadId] = useState("");
   const [activeJob, setActiveJob] = useState<SrtJob | null>(null);
   const [language, setLanguage] = useState("");
   const [localPath, setLocalPath] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [isDragging, setIsDragging] = useState(false);
+  const dragDepthRef = useRef(0);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<UploadProgress | null>(null);
 
   // Translation state
   const [translateOpen, setTranslateOpen] = useState(false);
@@ -35,6 +46,20 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
     serverApi.getLlmStatus(serverUrl).then(setLlmStatus).catch(() => {});
   }, [connected, translateOpen, serverUrl]);
 
+  function refreshUploads() {
+    serverApi
+      .listSrtUploads(serverUrl)
+      .then((res) => {
+        setUploads(res.uploads);
+        setSelectedUploadId((prev) =>
+          prev && res.uploads.some((u) => u.upload_id === prev)
+            ? prev
+            : res.uploads[0]?.upload_id ?? ""
+        );
+      })
+      .catch(() => {});
+  }
+
   useEffect(() => {
     if (!connected) return;
     serverApi
@@ -46,6 +71,7 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
         }
       })
       .catch(() => {});
+    refreshUploads();
   }, [connected, serverUrl]);
 
   // Poll active SRT job
@@ -92,18 +118,57 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
     return () => clearInterval(timer);
   }, [transJob, serverUrl]);
 
+  function acceptDroppedFile(file: File | null | undefined) {
+    if (!file) return;
+    setSelectedFile(file);
+  }
+
   async function handleUpload() {
     if (!selectedFile) return;
     setUploading(true);
+    setUploadProgress({ loaded: 0, total: selectedFile.size, percent: 0 });
     try {
-      const res = await serverApi.uploadSrtFile(serverUrl, selectedFile, language);
+      const res = await serverApi.uploadSrtFile(
+        serverUrl,
+        selectedFile,
+        language,
+        (prog) => setUploadProgress(prog)
+      );
       const job = await serverApi.getSrtJob(serverUrl, res.job_id);
       setActiveJob(job);
       setSelectedFile(null);
+      refreshUploads();
     } catch (err) {
       onToast(err instanceof Error ? err.message : "Upload failed");
     } finally {
       setUploading(false);
+      setUploadProgress(null);
+    }
+  }
+
+  async function handleTranscribeExistingUpload() {
+    if (!selectedUploadId) return;
+    try {
+      const res = await serverApi.transcribeUpload(serverUrl, selectedUploadId, language);
+      const job = await serverApi.getSrtJob(serverUrl, res.job_id);
+      setActiveJob(job);
+      serverApi.listSrtJobs(serverUrl).then((r) => setJobs(r.jobs)).catch(() => {});
+      onToast("Re-transcribing uploaded media...");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed starting transcription");
+    }
+  }
+
+  async function handleRetranscribeActive() {
+    if (!activeJob) return;
+    try {
+      const res = await serverApi.retranscribeSrtJob(serverUrl, activeJob.job_id, language);
+      const job = await serverApi.getSrtJob(serverUrl, res.job_id);
+      setActiveJob(job);
+      serverApi.listSrtJobs(serverUrl).then((r) => setJobs(r.jobs)).catch(() => {});
+      onToast("Re-transcribing with active Whisper model...");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "Failed starting re-transcription");
     }
   }
 
@@ -164,17 +229,73 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
           />
         </div>
 
-        <label className="rounded-xl border border-dashed border-white/15 hover:border-emerald-500/45 bg-black/20 p-4 text-center cursor-pointer transition-colors">
+        <label
+          onDragEnter={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragDepthRef.current += 1;
+            setIsDragging(true);
+          }}
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = "copy";
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+            if (dragDepthRef.current === 0) setIsDragging(false);
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            dragDepthRef.current = 0;
+            setIsDragging(false);
+            acceptDroppedFile(e.dataTransfer.files?.[0]);
+          }}
+          className={[
+            "relative rounded-xl border border-dashed p-4 text-center cursor-pointer transition-colors",
+            isDragging
+              ? "border-emerald-400 bg-emerald-500/15"
+              : "border-white/15 hover:border-emerald-500/45 bg-black/20",
+          ].join(" ")}
+        >
           <input
             type="file"
             accept="video/*,audio/*"
             className="hidden"
-            onChange={(e) => setSelectedFile(e.target.files?.[0] ?? null)}
+            onChange={(e) => acceptDroppedFile(e.target.files?.[0])}
           />
-          <Upload className="w-5 h-5 text-zinc-400 mx-auto mb-1.5" />
-          <div className="text-xs text-zinc-300 truncate">
-            {selectedFile ? selectedFile.name : "Choose video or audio file"}
+          {selectedFile && !uploading && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setSelectedFile(null);
+              }}
+              title="Clear selection"
+              className="absolute top-2 right-2 p-1 rounded-md text-zinc-400 hover:text-zinc-100 hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <Upload
+            className={`w-5 h-5 mx-auto mb-1.5 ${isDragging ? "text-emerald-300" : "text-zinc-400"}`}
+          />
+          <div className="text-xs text-zinc-200 truncate px-3">
+            {isDragging
+              ? "Drop video or audio file here"
+              : selectedFile
+                ? selectedFile.name
+                : "Drop video/audio here or click to browse"}
           </div>
+          {selectedFile && (
+            <div className="text-[11px] text-zinc-400 mt-0.5">
+              {formatBytes(selectedFile.size)}
+            </div>
+          )}
         </label>
 
         <button
@@ -183,8 +304,67 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
           onClick={handleUpload}
           className="h-8 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-500/40 text-emerald-200 text-xs font-medium disabled:opacity-40 cursor-pointer"
         >
-          {uploading ? "Uploading..." : "Upload & Generate SRT"}
+          {uploading
+            ? `Uploading (${uploadProgress?.percent ?? 0}%)...`
+            : "Upload & Generate SRT"}
         </button>
+
+        {uploading && uploadProgress && (
+          <div className="rounded-xl bg-black/30 border border-white/[0.07] p-3 space-y-1.5">
+            <div className="flex justify-between text-[11px] text-zinc-300 gap-2">
+              <span className="truncate">
+                Uploading ({formatBytes(uploadProgress.loaded)} / {formatBytes(uploadProgress.total)})
+              </span>
+              <span className="shrink-0 font-mono">{uploadProgress.percent}%</span>
+            </div>
+            <div className="h-1.5 rounded-full bg-white/[0.06] overflow-hidden">
+              <div
+                className="h-full bg-sky-400 transition-all duration-150"
+                style={{ width: `${Math.max(2, uploadProgress.percent)}%` }}
+              />
+            </div>
+          </div>
+        )}
+
+        <div className="border-t border-white/[0.06] pt-3 space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="block text-[11px] text-zinc-400">Previously Uploaded</label>
+            <button
+              type="button"
+              disabled={!connected}
+              onClick={refreshUploads}
+              title="Refresh uploaded files"
+              className="text-zinc-500 hover:text-zinc-200 disabled:opacity-40 cursor-pointer"
+            >
+              <RefreshCw className="w-3 h-3" />
+            </button>
+          </div>
+          {uploads.length === 0 ? (
+            <p className="text-[11px] text-zinc-500">No uploaded files cached yet.</p>
+          ) : (
+            <div className="flex gap-1.5">
+              <select
+                value={selectedUploadId}
+                onChange={(e) => setSelectedUploadId(e.target.value)}
+                className="flex-1 min-w-0 h-8 px-2 rounded-lg bg-black/35 border border-white/[0.08] text-xs text-zinc-100 focus:outline-none focus:border-emerald-500/50"
+              >
+                {uploads.map((u) => (
+                  <option key={u.upload_id} value={u.upload_id} className="bg-[#141821]">
+                    {u.filename} ({formatBytes(u.size_bytes)})
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={!connected || !selectedUploadId || isProcessing}
+                onClick={handleTranscribeExistingUpload}
+                className="h-8 px-2.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] border border-white/10 text-xs text-zinc-200 disabled:opacity-40 cursor-pointer shrink-0"
+              >
+                Run
+              </button>
+            </div>
+          )}
+        </div>
 
         <div className="border-t border-white/[0.06] pt-3 space-y-2">
           <label className="block text-[11px] text-zinc-400">Or Server-Local Path</label>
@@ -244,6 +424,18 @@ export default function SrtView({ serverUrl, connected, onToast }: SrtViewProps)
           </div>
 
           <div className="flex items-center gap-1.5">
+            {activeJob && (activeJob.can_retranscribe ?? activeJob.can_extract_frames) && (
+              <button
+                type="button"
+                disabled={isProcessing || uploading}
+                onClick={handleRetranscribeActive}
+                title="Re-transcribe original media with the currently selected Whisper model"
+                className="h-7 px-2.5 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-xs text-zinc-200 flex items-center gap-1.5 disabled:opacity-40 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Re-transcribe</span>
+              </button>
+            )}
             <button
               type="button"
               disabled={!activeJob?.srt_text}

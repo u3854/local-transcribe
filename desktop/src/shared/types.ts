@@ -266,4 +266,21 @@ export interface SrtJob {
   srt_text?: string;
   error?: string | null;
   created_at?: string;
+  can_extract_frames?: boolean;
+  can_retranscribe?: boolean;
+}
+
+export interface UploadedMediaItem {
+  upload_id: string;
+  filename: string;
+  size_bytes: number;
+  modified_at: string;
+  latest_job_id: string | null;
+  latest_status: string | null;
+}
+
+export interface UploadProgress {
+  loaded: number;
+  total: number;
+  percent: number;
 }
